@@ -353,6 +353,9 @@ unsafe extern "system" fn notes_proc(h: H, m: u32, wp: usize, lp: isize) -> isiz
 fn main() { start() }
 
 pub fn start() {
+    // Everything loaded from here on comes from System32, never from the folder Stix was downloaded to.
+    // build.rs does the same for what Windows loads before this line.
+    unsafe { SetDefaultDllDirectories(0x800); }
     unsafe {
         SetProcessDpiAwarenessContext(-4);
         #[cfg(feature = "dev")] if dev::run() { return; }

@@ -2,6 +2,10 @@
 
 What changed in each version of Stix, newest first.
 
+## 1.0.1 (2026-12-27)
+
+- Safer to download: Stix and its installer only load Windows' own files, never a fake one lying in the same folder.
+
 ## 1.0 (2026-12-27)
 
 The first public version.

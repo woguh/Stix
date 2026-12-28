@@ -181,6 +181,9 @@ fn main() {
     fs::write(&p, out).unwrap();
     println!("cargo:rustc-link-arg-bins={}", p.display());
     println!("cargo:rustc-link-arg-bins=/MANIFEST:NO");
+    // Take Windows' files from System32 only. Otherwise a fake one lying next to a downloaded
+    // installer would be loaded in place of the real one.
+    println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     // Loaded only when a picture is saved, a dialog opens or an update is looked for, which keeps the idle app small.
     for d in ["gdiplus", "comdlg32", "ole32", "winhttp"] { println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{d}.dll"); }
     println!("cargo:rustc-link-arg-bins=delayimp.lib");

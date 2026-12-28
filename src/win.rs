@@ -135,6 +135,7 @@ extern "system" {
     pub fn GetModuleHandleW(n: *const u16) -> H;
     pub fn GetModuleFileNameW(h: H, s: *mut u16, n: u32) -> u32;
     pub fn GetLastError() -> u32;
+    pub fn SetDefaultDllDirectories(f: u32) -> i32;
     pub fn CreateMutexW(a: PVOID, o: i32, n: *const u16) -> H;
     pub fn GlobalAlloc(f: u32, n: usize) -> H;
     pub fn GlobalLock(h: H) -> PVOID;

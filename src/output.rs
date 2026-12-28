@@ -107,25 +107,23 @@ pub fn print(img: &Image) -> Result<(), String> {
 pub fn pick_folder(owner: H) -> Option<String> {
     const CLSID: GUID = GUID { a: 0xDC1C5A9C, b: 0xE88A, c: 0x4DDE, d: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7] };
     const IID: GUID = GUID { a: 0xD57C7288, b: 0xD4AD, c: 0x4768, d: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60] };
-    type Obj = *mut *const usize;
     unsafe {
         CoInitializeEx(core::ptr::null_mut(), 2);
         let mut d: Obj = core::ptr::null_mut();
         if CoCreateInstance(&CLSID, core::ptr::null_mut(), 1, &IID, &mut d as *mut _ as *mut PVOID) != 0 { return None; }
-        macro_rules! call { ($o:expr, $i:expr, ($($t:ty),*), $($a:expr),*) => { core::mem::transmute::<usize, unsafe extern "system" fn(Obj $(, $t)*) -> i32>(*(*$o).add($i))($o $(, $a)*) } }
         let mut out = None;
-        call!(d, 9, (u32), 0x20 | 0x40 | 0x800); // pick folders, real paths only
-        if call!(d, 3, (H), owner) == 0 {
+        com!(d, 9, (u32), 0x20 | 0x40 | 0x800); // pick folders, real paths only
+        if com!(d, 3, (H), owner) == 0 {
             let mut item: Obj = core::ptr::null_mut();
-            if call!(d, 20, (*mut Obj), &mut item) == 0 {
+            if com!(d, 20, (*mut Obj), &mut item) == 0 {
                 let mut s: *mut u16 = core::ptr::null_mut();
-                if call!(item, 5, (u32, *mut *mut u16), 0x80058000, &mut s) == 0 && !s.is_null() {
+                if com!(item, 5, (u32, *mut *mut u16), 0x80058000, &mut s) == 0 && !s.is_null() {
                     out = Some(take_com_text(s));
                 }
-                call!(item, 2, (),);
+                com!(item, 2, (),);
             }
         }
-        call!(d, 2, (),);
+        com!(d, 2, (),);
         out
     }
 }

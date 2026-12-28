@@ -29,7 +29,10 @@ macro_rules! zeroed { ($($t:ty),*) => { $(impl Default for $t { fn default() -> 
 #[repr(C)] #[derive(Default)] pub struct MENUINFO { pub size: u32, pub mask: u32, pub style: u32, pub max: u32, pub back: H, pub help: u32, pub data: usize }
 #[repr(C)] pub struct MEASUREITEM { pub ctl: u32, pub ctl_id: u32, pub id: u32, pub w: u32, pub h: u32, pub data: usize }
 #[repr(C)] pub struct DRAWITEM { pub ctl: u32, pub ctl_id: u32, pub id: u32, pub action: u32, pub state: u32, pub item: H, pub dc: H, pub rc: RECT, pub data: usize }
-zeroed!(MENUITEMINFOW, WNDCLASSEXW, PAINTSTRUCT, NOTIFYICONDATAW, ICONINFO, CURSORINFO, OPENFILENAMEW, PRINTDLGW, DOCINFOW, GdiplusStartupInput);
+#[repr(C)] pub struct SECURITY_ATTRIBUTES { pub size: u32, pub desc: PVOID, pub inherit: i32 }
+#[repr(C)] pub struct STARTUPINFOW { pub size: u32, pub names: [usize; 3], pub place: [u32; 8], pub show: [u16; 2], pub extra: usize, pub pipes: [H; 3] }
+#[repr(C)] pub struct PROCESS_INFORMATION { pub process: H, pub thread: H, pub pid: u32, pub tid: u32 }
+zeroed!(STARTUPINFOW, PROCESS_INFORMATION, MENUITEMINFOW, WNDCLASSEXW, PAINTSTRUCT, NOTIFYICONDATAW, ICONINFO, CURSORINFO, OPENFILENAMEW, PRINTDLGW, DOCINFOW, GdiplusStartupInput);
 
 #[link(name = "user32")]
 #[cfg_attr(not(feature = "dev"), allow(dead_code))]
@@ -48,6 +51,7 @@ extern "system" {
     pub fn WaitMessage() -> i32;
     pub fn TranslateMessage(m: *const MSG) -> i32;
     pub fn DispatchMessageW(m: *const MSG) -> isize;
+    pub fn PostThreadMessageW(t: u32, m: u32, w: usize, l: isize) -> i32;
     pub fn PostMessageW(h: H, m: u32, w: usize, l: isize) -> i32;
     pub fn PostQuitMessage(c: i32);
     pub fn RegisterWindowMessageW(s: *const u16) -> u32;
@@ -63,6 +67,7 @@ extern "system" {
     pub fn GetCursorPos(p: *mut POINT) -> i32;
     pub fn GetCursorInfo(p: *mut CURSORINFO) -> i32;
     pub fn GetIconInfo(i: H, p: *mut ICONINFO) -> i32;
+    pub fn DestroyIcon(i: H) -> i32;
     pub fn DrawIconEx(dc: H, x: i32, y: i32, i: H, w: i32, h: i32, step: u32, br: H, f: u32) -> i32;
     pub fn LoadCursorW(i: H, n: usize) -> H;
     pub fn SetCursor(c: H) -> H;
@@ -96,6 +101,7 @@ extern "system" {
     pub fn SetClipboardData(f: u32, h: H) -> H;
     pub fn CloseClipboard() -> i32;
     pub fn FindWindowW(c: *const u16, n: *const u16) -> H;
+    pub fn GetWindowThreadProcessId(h: H, pid: *mut u32) -> u32;
     pub fn GetWindowLongPtrW(h: H, i: i32) -> isize;
     pub fn SetWindowLongPtrW(h: H, i: i32, v: isize) -> isize;
     pub fn SendMessageW(h: H, m: u32, w: usize, l: isize) -> isize;
@@ -147,6 +153,17 @@ extern "system" {
     pub fn ReadFile(h: H, b: *mut u8, n: u32, got: *mut u32, o: PVOID) -> i32;
     pub fn WriteFile(h: H, b: *const u8, n: u32, put: *mut u32, o: PVOID) -> i32;
     pub fn GetFileAttributesW(n: *const u16) -> u32;
+    pub fn GetFileSizeEx(h: H, n: *mut i64) -> i32;
+    pub fn MoveFileExW(a: *const u16, b: *const u16, f: u32) -> i32;
+    pub fn DeleteFileW(n: *const u16) -> i32;
+    pub fn RemoveDirectoryW(n: *const u16) -> i32;
+    pub fn SetCurrentDirectoryW(n: *const u16) -> i32;
+    pub fn GetTempPathW(n: u32, b: *mut u16) -> u32;
+    pub fn GetCommandLineW() -> *const u16;
+    pub fn OpenProcess(a: u32, inherit: i32, pid: u32) -> H;
+    pub fn QueryFullProcessImageNameW(h: H, f: u32, b: *mut u16, n: *mut u32) -> i32;
+    pub fn CreateProcessW(app: *const u16, line: *mut u16, pa: PVOID, ta: PVOID, inherit: i32, f: u32, env: PVOID, dir: *const u16, start: *const STARTUPINFOW, out: *mut PROCESS_INFORMATION) -> i32;
+    pub fn WaitForSingleObject(h: H, ms: u32) -> u32;
     pub fn Sleep(ms: u32);
     pub fn IsProcessorFeaturePresent(f: u32) -> i32;
     pub fn GetLocalTime(t: *mut [u16; 8]);
@@ -162,6 +179,7 @@ extern "system" {
 #[link(name = "advapi32")]
 extern "system" {
     pub fn RegSetKeyValueW(k: isize, sub: *const u16, v: *const u16, ty: u32, d: *const c_void, n: u32) -> i32;
+    pub fn RegDeleteTreeW(k: isize, sub: *const u16) -> i32;
     pub fn RegDeleteKeyValueW(k: isize, sub: *const u16, v: *const u16) -> i32;
     pub fn RegGetValueW(k: isize, sub: *const u16, v: *const u16, f: u32, ty: *mut u32, d: PVOID, n: *mut u32) -> i32;
 }
@@ -187,6 +205,7 @@ extern "system" {
     pub fn WinHttpSendRequest(r: PVOID, head: *const u16, n: u32, body: *const c_void, bn: u32, total: u32, ctx: usize) -> i32;
     pub fn WinHttpReceiveResponse(r: PVOID, x: PVOID) -> i32;
     pub fn WinHttpQueryHeaders(r: PVOID, what: u32, name: *const u16, out: PVOID, n: *mut u32, i: *mut u32) -> i32;
+    pub fn WinHttpReadData(r: PVOID, b: *mut u8, n: u32, got: *mut u32) -> i32;
     pub fn WinHttpCloseHandle(h: PVOID) -> i32;
 }
 #[link(name = "ole32")]
@@ -208,6 +227,19 @@ pub const SRCCOPY: u32 = 0x00CC0020;
 pub const HKCU: isize = 0x8000_0001u32 as i32 as isize;
 
 /// UTF-16, NUL-terminated.
+/// A Windows object, and a call to one of its functions by position.
+pub type Obj = *mut *const usize;
+macro_rules! com { ($o:expr, $i:expr, ($($t:ty),*), $($a:expr),*) => { core::mem::transmute::<usize, unsafe extern "system" fn(Obj $(, $t)*) -> i32>(*(*$o).add($i))($o $(, $a)*) } }
+pub(crate) use com;
+
+/// Whether the user lets Windows animate things.
+pub fn animations() -> bool { let mut on = 1i32; unsafe { SystemParametersInfoW(0x1042, 0, &mut on as *mut _ as PVOID, 0); } on != 0 }
+/// Colors a title bar to match the window under it.
+pub fn title_bar(h: H) {
+    use crate::raster::{DEEP, PLUM, WHITE};
+    for (what, v) in [(20, 1), (35, bgr(PLUM)), (36, bgr(WHITE)), (34, bgr(DEEP))] { unsafe { DwmSetWindowAttribute(h, what, &v as *const u32 as _, 4); } }
+}
+
 pub fn w(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
 pub fn from_w(s: &[u16]) -> String { String::from_utf16_lossy(&s[..s.iter().position(|&c| c == 0).unwrap_or(s.len())]) }
 pub fn put_w(dst: &mut [u16], s: &str) {
@@ -227,7 +259,6 @@ pub fn key_down(vk: i32) -> bool { unsafe { GetKeyState(vk) < 0 } }
 pub fn inst() -> H { unsafe { GetModuleHandleW(core::ptr::null()) } }
 pub fn cursor_pos() -> POINT { let mut p = POINT::default(); unsafe { GetCursorPos(&mut p); } p }
 
-/// The monitor holding a screen point: (whole area, work area, scale).
 /// Every screen, on the desktop's own coordinates.
 pub fn monitors() -> Vec<RECT> {
     unsafe extern "system" fn add(_: H, _: H, r: *const RECT, out: isize) -> i32 { (*(out as *mut Vec<RECT>)).push(*r); 1 }
@@ -235,6 +266,7 @@ pub fn monitors() -> Vec<RECT> {
     unsafe { EnumDisplayMonitors(0, core::ptr::null(), add, &mut v as *mut Vec<RECT> as isize); }
     v
 }
+/// The monitor holding a screen point: (whole area, work area, scale).
 pub fn monitor_at(x: i32, y: i32) -> (RECT, RECT, f32) {
     unsafe {
         let m = MonitorFromPoint(POINT { x, y }, 2);

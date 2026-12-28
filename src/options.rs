@@ -4,11 +4,19 @@ use crate::{gfx::*, raster::*, settings::{self, Settings}, sys::*, update::News,
 pub const W: i32 = 500;
 pub const HT: i32 = 602;
 const N: usize = 9;
-const ROWS: [&str; N] = ["Shortcut", "Save folder", "Ask where to save each time", "File type", "Include the mouse pointer", "Darken the screen", "Start with Windows", "Check for updates every week", concat!("Version ", env!("CARGO_PKG_VERSION"))];
+const ROWS: [&str; N] = ["Shortcut", "Save folder", "Ask where to save each time", "File type", "Include the mouse pointer", "Darken the screen", "Start with Windows", "Check for updates every week", concat!("Version ", env!("STIX_VERSION"))];
 const TOPS: [i32; N] = [20, 112, 172, 222, 298, 348, 424, 474, 534];
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Ask { None, Changed, Folder, Startup, Listen, Rebind, Check }
+
+/// A switch, 46 by 24, sliding from off to on as `k` goes from 0 to 1.
+pub fn toggle(c: &mut Canvas, x: f32, y: f32, k: f32, hot: bool, s: f32) {
+    let (w, h) = (46.0, 24.0);
+    c.rrect(x * s, y * s, w * s, h * s, 12.0 * s, if hot { 0x634778 } else { DEEP }, 1.0);
+    if k > 0.0 { c.rrect(x * s, y * s, w * s, h * s, 12.0 * s, PURPLE, k); }
+    c.rrect((x + 3.0 + k * (w - h)) * s, (y + 3.0) * s, (h - 6.0) * s, (h - 6.0) * s, 9.0 * s, WHITE, 1.0);
+}
 
 pub struct Options { pub hwnd: H, pub dib: Option<Dib>, pub s: f32, pub listening: bool, pub taken: bool, pub startup: bool, pub news: News, knob: [f32; N], hover: Option<usize>, focus: usize, keys: bool, slide: bool, pub dirty: bool }
 
@@ -143,13 +151,13 @@ impl Options {
         let status = match &self.news {
             News::Checking => "Checking…".to_string(),
             News::Latest => "You have the newest version.".to_string(),
-            News::New(v) => format!("Stix {v} is out."),
+            News::New(v, _) => format!("Stix {v} is out."),
             News::NoRelease => "No public release on GitHub yet.".to_string(),
             News::Offline => "Can't reach GitHub. Check your connection.".to_string(),
             News::Idle if set.checked == 0 => "Not checked yet.".to_string(),
             News::Idle => match (unix_time() - set.checked).max(0) / 86_400 { 0 => "Checked in the last day.".to_string(), 1 => "Checked 1 day ago.".to_string(), n => format!("Checked {n} days ago.") },
         };
-        put(c, &fit(&status, Face::Ui, f(13.0), f(Self::ctl(8).0 - 28.0 - 16.0)), Face::Ui, 13.0, 28.0, TOPS[8] as f32 + 33.0, match self.news { News::New(_) => LILAC, News::Offline => 0xFF9AA8, _ => MUTED });
+        put(c, &fit(&status, Face::Ui, f(13.0), f(Self::ctl(8).0 - 28.0 - 16.0)), Face::Ui, 13.0, 28.0, TOPS[8] as f32 + 33.0, match self.news { News::New(..) => LILAC, News::Offline => 0xFF9AA8, _ => MUTED });
         for i in 0..N {
             let (x, y, w, h) = Self::ctl(i);
             let hot = self.hover == Some(i);
@@ -162,9 +170,9 @@ impl Options {
                     center(c, &t, Face::Bold, 14.0, x, w, y + h / 2.0, if live { WHITE } else { LILAC });
                 }
                 8 => {
-                    let (new, idle) = (matches!(self.news, News::New(_)), self.news != News::Checking);
+                    let (new, idle) = (matches!(self.news, News::New(..)), self.news != News::Checking);
                     r(c, x, y, w, h, 7.0, if new { if hot { LIFT } else { PURPLE } } else if hot && idle { DEEP } else { RAISE });
-                    center(c, if new { "Download" } else { "Check now" }, Face::Bold, 14.0, x, w, y + h / 2.0, if new { WHITE } else if idle { LILAC } else { MUTED });
+                    center(c, if new { "What's new" } else { "Check now" }, Face::Bold, 14.0, x, w, y + h / 2.0, if new { WHITE } else if idle { LILAC } else { MUTED });
                 }
                 3 => {
                     r(c, x, y, w, h, 7.0, RAISE);
@@ -184,10 +192,7 @@ impl Options {
                     put(c, &t, Face::Bold, 14.0, x + w - tw, cy, WHITE);
                 }
                 _ => {
-                    let k = self.knob[i];
-                    r(c, x, y, w, h, 12.0, if hot { 0x634778 } else { DEEP });
-                    if k > 0.0 { c.rrect(x * s, y * s, w * s, h * s, 12.0 * s, PURPLE, k); }
-                    r(c, x + 3.0 + k * (w - h), y + 3.0, h - 6.0, h - 6.0, 9.0, WHITE);
+                    toggle(c, x, y, self.knob[i], hot, s);
                 }
             }
             if self.keys && self.focus == i { c.ring((x - 4.0) * s, (y - 4.0) * s, (w + 8.0) * s, (h + 8.0) * s, if matches!(i, 2 | 4 | 6 | 7) { 16.0 } else { 10.0 } * s, 2.0 * s, LILAC, 1.0); }

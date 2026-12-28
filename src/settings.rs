@@ -1,6 +1,9 @@
 //! Preferences, kept in %APPDATA%\Stix\settings.ini as plain `key=value` lines.
 use crate::{sys::*, win::*};
 
+/// What Stix is called in Windows' lists, and the name of its folders.
+pub const NAME: &str = "Stix";
+
 #[derive(Clone, PartialEq, Debug)]
 pub struct Settings { pub mods: u32, pub vk: u32, pub folder: String, pub ask: bool, pub jpg: bool, pub pointer: bool, pub dim: i32, pub color: u8, pub thick: i32,
     /// Look for updates weekly, and when that last worked (seconds since 1970).
@@ -12,9 +15,8 @@ impl Default for Settings {
 fn pictures() -> String {
     known_folder(39).map_or("C:\\Stix".into(), |p| p + "\\Stix")
 }
-fn file() -> Option<String> {
-    known_folder(26).map(|p| p + "\\Stix\\settings.ini")
-}
+pub fn folder() -> Option<String> { known_folder(26).map(|p| format!("{p}\\{NAME}")) }
+fn file() -> Option<String> { folder().map(|p| p + "\\settings.ini") }
 
 impl Settings {
     pub fn load() -> Self { file().and_then(|p| read_text(&p)).map_or_else(Self::default, |t| Self::parse(&t)) }
@@ -48,7 +50,7 @@ impl Settings {
         if cfg!(feature = "dev") { return; } // trial runs leave real settings alone
         if let Some(p) = file() {
             make_dirs(parent(&p));
-            write_text(&p, &self.text());
+            write_file(&p, self.text().as_bytes());
         }
     }
     pub fn hotkey(&self) -> String {
@@ -70,18 +72,22 @@ pub fn key_name(vk: u32) -> String {
 }
 
 const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-pub fn starts_with_windows() -> bool {
-    unsafe { RegGetValueW(HKCU, w(RUN).as_ptr(), w("Stix").as_ptr(), 2, core::ptr::null_mut(), core::ptr::null_mut(), core::ptr::null_mut()) == 0 }
+/// The command Windows runs at sign-in, if Stix is set to start with it.
+pub fn startup_command() -> Option<String> { reg_text(RUN, NAME) }
+pub fn starts_with_windows() -> bool { startup_command().is_some() }
+/// `exe` is the copy to start, or `None` to stop starting any.
+pub fn set_starts_with_windows(exe: Option<&str>) {
+    match exe { Some(p) => reg_set(RUN, NAME, &format!("\"{p}\"")), None => unsafe { RegDeleteKeyValueW(HKCU, w(RUN).as_ptr(), w(NAME).as_ptr()); } }
 }
-pub fn set_starts_with_windows(on: bool) -> bool {
-    unsafe {
-        if !on { return RegDeleteKeyValueW(HKCU, w(RUN).as_ptr(), w("Stix").as_ptr()) == 0; }
-        let mut b = [0u16; 1024];
-        GetModuleFileNameW(0, b.as_mut_ptr(), 1024);
-        let v = w(&format!("\"{}\"", from_w(&b)));
-        RegSetKeyValueW(HKCU, w(RUN).as_ptr(), w("Stix").as_ptr(), 1, v.as_ptr() as _, v.len() as u32 * 2) == 0
-    }
+
+// The current user's part of the registry.
+pub fn reg_text(key: &str, name: &str) -> Option<String> {
+    let mut b = [0u16; 1024];
+    let mut n = 2048;
+    (unsafe { RegGetValueW(HKCU, w(key).as_ptr(), w(name).as_ptr(), 2, core::ptr::null_mut(), b.as_mut_ptr() as _, &mut n) } == 0).then(|| from_w(&b))
 }
+pub fn reg_set(key: &str, name: &str, v: &str) { let v = w(v); unsafe { RegSetKeyValueW(HKCU, w(key).as_ptr(), w(name).as_ptr(), 1, v.as_ptr() as _, v.len() as u32 * 2); } }
+pub fn reg_set_number(key: &str, name: &str, v: u32) { unsafe { RegSetKeyValueW(HKCU, w(key).as_ptr(), w(name).as_ptr(), 4, &v as *const u32 as _, 4); } }
 
 #[cfg(test)]
 mod tests {

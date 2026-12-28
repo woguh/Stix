@@ -1,0 +1,3 @@
+# To publish a new Stix: write what changed at the top of CHANGELOG.md, raise the number below, and
+# push to main. GitHub then builds Stix.exe and Stix-Setup.exe and publishes them with those notes.
+1.0

@@ -1,10 +1,11 @@
-//! Developer tools: `--scenes <dir>` renders test pictures, `--bench` prints timings.
+//! Developer tools: `--scenes <dir>` renders test pictures, `--readme <dir>` the readme's pictures,
+//! `--bench` prints timings.
 use crate::{gfx::*, options::*, output, overlay::{probe::*, *}, settings::Settings};
 use std::{path::Path, time::Instant};
 
 pub fn run() -> bool {
     let a: Vec<String> = std::env::args().collect();
-    match a.get(1).map(String::as_str) { Some("--scenes") => scenes(Path::new(&a[2])), Some("--bench") => bench(), Some("--clip") => clip(), Some("--big") => bench_big(), _ => return false }
+    match a.get(1).map(String::as_str) { Some("--scenes") => scenes(Path::new(&a[2])), Some("--bench") => bench(), Some("--readme") => readme(Path::new(&a[2])), Some("--clip") => clip(), Some("--big") => bench_big(), _ => return false }
     true
 }
 fn scenes(dir: &Path) {
@@ -57,12 +58,68 @@ fn scenes(dir: &Path) {
         let mut set = Settings { folder: "C:\\Users\\someone\\Pictures\\Stix".into(), ..Default::default() };
         let mut p = Options::new(0, s, &set, taken, true);
         p.listening = listen;
-        if taken { p.key(0x09, &mut set); p.news = crate::update::News::New("0.5.0".into()); }
+        if taken { p.key(0x09, &mut set); p.news = crate::update::News::New("1.1".into(), String::new()); }
         p.dirty = true;
         p.frame(1.0, &set);
         let d = p.dib.as_ref().unwrap();
         save(n, &Image { w: d.w, h: d.h, px: d.px().to_vec() });
     }
+    let log = include_str!("../CHANGELOG.md");
+    for (n, s, v, t) in [("n1-notes", 1.0, "1.1", log.to_string()), ("n2-many-150", 1.5, "1.2", format!("## 1.2 (2027-02-01)\n\n- A made-up change with enough words in it to need a second line in this window.\n\n{log}")), ("n3-none", 1.0, "1.1", String::new())] {
+        let mut p = crate::notes::Notes::new(0, s, v, &t);
+        p.frame();
+        let d = p.dib.as_ref().unwrap();
+        save(&format!("{n}.png"), &Image { w: d.w, h: d.h, px: d.px().to_vec() });
+    }
+    use crate::setup::{Job::*, *};
+    for (n, j, s, had, end, keys) in [("s1-install", Install, 1.0, None, None, false), ("s2-installed", Install, 1.0, None, Some(Ok(())), false), ("s3-update-150", Install, 1.5, Some("0.4.2"), None, true),
+        ("s4-blocked", Install, 1.0, None, Some(Err("Windows blocked writing to your Programs folder.".to_string())), false), ("s5-remove", Remove, 1.0, None, None, false), ("s6-removed", Remove, 1.0, None, Some(Ok(())), false)] {
+        let mut p = Setup::new(0, s, j, had.map(String::from), [j == Install, false], true);
+        if keys { p.key(0x28); }
+        if let Some(r) = end { p.finish(r); }
+        p.frame(1.0);
+        let d = p.dib.as_ref().unwrap();
+        save(&format!("{n}.png"), &Image { w: d.w, h: d.h, px: d.px().to_vec() });
+    }
+}
+/// The readme's pictures, drawn by Stix itself at twice their shown size.
+fn readme(dir: &Path) {
+    use crate::raster::*;
+    let save = |n: &str, i: &Image| output::save(&dir.join(n).to_string_lossy(), i).unwrap();
+    let put = |c: &mut Canvas, t: &str, face: Face, px: i32, x: i32, mid: i32, col: u32| { let m = text(t, face, px); c.mask(&m, x, mid - m.h / 2, col, 1.0); };
+    // A capture in progress, with the title as the thing being captured.
+    let mut o = overlay(1760, 800, 2.0);
+    desktop(&mut o, |c| {
+        c.px.fill(0xFF00_0000 | PURPLE);
+        // Windows leaves the edges of very large letters jagged, so these are drawn larger and shrunk.
+        let m = text("Stix", Face::Bold, 1200);
+        let (w, h) = (m.w / 4, m.h / 4);
+        let a = (0..h * w).map(|i| ((0..16).map(|k| m.a[((i / w * 4 + k / 4) * m.w + i % w * 4 + k % 4) as usize] as u32).sum::<u32>() / 16) as u8).collect();
+        c.mask(&Mask { w, h, a }, 214, 300 - h / 2, WHITE, 1.0);
+        put(c, "Press Print Screen, drag an area, copy it.", Face::Ui, 54, 226, 520, WHITE);
+    });
+    drag(&mut o, (150, 124), (1500, 616), 6);
+    tool(&mut o, Tool::Arrow, 2, 7); drag(&mut o, (966, 262), (780, 296), 6);
+    tool(&mut o, Tool::Text, 2, 7); drag(&mut o, (1010, 214), (1010, 214), 1); for ch in "open in 30 ms".chars() { o.char(ch as u32); }
+    drag(&mut o, (1300, 560), (1300, 560), 1);
+    tool(&mut o, Tool::Arrow, 2, 7); o.moved(20, 780); o.frame(1.0);
+    save("hero.png", &picture(&o));
+    // Each time is a selection as long as the wait.
+    let (w, h) = (1760, 520);
+    let mut px = vec![0xFF00_0000 | PLUM; (w * h) as usize];
+    let c = &mut Canvas::new(&mut px, w, h);
+    for (i, (name, ms)) in [("Stix", 30), ("Lightshot", 116), ("Snipping Tool", 280)].into_iter().enumerate() {
+        let y = 84 + i as i32 * 148;
+        put(c, name, if i == 0 { Face::Bold } else { Face::Ui }, 38, 56, y + 32, WHITE);
+        let r = Rect::wh(360, y, ms * 1200 / 280, 64);
+        c.rrect(r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 0.0, if i == 0 { PURPLE } else { DEEP }, 1.0);
+        if i == 0 { frame(c, r, 2.0); }
+        let t = text(&format!("{ms} ms"), Face::Bold, 28);
+        let tag = Rect::wh(r.r + 24, y + 8, t.w + 32, 48);
+        pill(c, &tag, 2.0);
+        c.mask(&t, tag.l + 16, tag.t + (48 - t.h) / 2, WHITE, 1.0);
+    }
+    save("speed.png", &Image { w, h, px });
 }
 fn bench() {
     let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;

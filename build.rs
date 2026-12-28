@@ -44,13 +44,27 @@ fn small(n: i32) -> [Vec<Line>; 2] {
     let cross = shape(&[(c, reach), (c + 2, reach), (c + 2, c), (n - reach, c), (n - reach, c + 2), (c + 2, c + 2), (c + 2, n - reach), (c, n - reach), (c, c + 2), (reach, c + 2), (reach, c), (c, c)]);
     [brackets, cross]
 }
-/// The icon at one size. Tiny ones are a little brighter, to read on a dark taskbar as well as a
-/// light one, and use two purples: Windows takes a one-color icon for a plain symbol and inverts
-/// it in notifications, which turns purple into green.
+/// The icon at one size, always in two purples: Windows takes a one-color icon for a plain symbol
+/// and inverts it in notifications, which turns purple into green. It uses the small icon from the
+/// tray, but a large one once Stix is in the Start menu. Tiny ones are a little brighter, to read on
+/// a dark taskbar as well as a light one.
 fn icon(n: i32) -> Vec<u32> {
-    if n >= 32 { return fill(n, &logo(), 0x9922D2); }
-    let [brackets, cross] = small(n);
-    fill(n, &brackets, 0xB24BE2).iter().zip(fill(n, &cross, 0xD07AFA)).map(|(a, b)| a | b).collect()
+    let ([a, b], (one, two)) = if n >= 32 { (parts(), (0x9922D2, 0xC45BF2)) } else { (small(n), (0xB24BE2, 0xD07AFA)) };
+    fill(n, &a, one).iter().zip(fill(n, &b, two)).map(|(a, b)| a | b).collect()
+}
+/// The logo's outer brackets, and everything inside them.
+fn parts() -> [Vec<Line>; 2] {
+    let (mut outer, mut inner, mut shape) = (vec![], vec![], vec![]);
+    for q in logo() {
+        // An outline ends where it began.
+        shape.push(q);
+        let first: Line = shape[0];
+        if (q[2], q[3]) != (first[0], first[1]) { continue; }
+        let edge = shape.iter().any(|q| q.iter().any(|v| !(0.12..0.88).contains(v)));
+        if edge { &mut outer } else { &mut inner }.append(&mut shape);
+    }
+    outer.append(&mut shape);
+    [outer, inner]
 }
 /// Fills outlines, eight samples each way per pixel.
 fn fill(n: i32, lines: &[Line], color: u32) -> Vec<u32> {
@@ -149,8 +163,11 @@ fn main() {
         res(&mut out, 3, i as u16 + 1, &d);
     }
     res(&mut out, 14, 1, &group);
-    let ver = env::var("CARGO_PKG_VERSION").unwrap();
-    let n: Vec<u32> = ver.split('.').map(|v| v.parse().unwrap()).collect();
+    println!("cargo:rerun-if-changed=release.txt");
+    let ver = fs::read_to_string("release.txt").unwrap().lines().find(|l| l.starts_with(|c: char| c.is_ascii_digit())).expect("a version in release.txt").trim().to_string();
+    println!("cargo:rustc-env=STIX_VERSION={ver}");
+    let mut n: Vec<u32> = ver.split('.').map(|v| v.parse().expect("a version such as 1.0 or 1.0.1 in release.txt")).collect();
+    n.resize(3, 0);
     let (hi, lo) = (n[0] << 16 | n[1], n[2] << 16);
     let fixed: Vec<u8> = [0xFEEF04BD, 0x10000, hi, lo, hi, lo, 0x3F, 0, 0x40004, 1, 0, 0, 0u32].iter().flat_map(|v| v.to_le_bytes()).collect();
     // Task Manager shows FileDescription as the app's name.
@@ -159,7 +176,7 @@ fn main() {
         node("StringFileInfo", true, &[], &[node("040904b0", true, &[], &text)]),
         node("VarFileInfo", true, &[], &[node("Translation", false, &[9, 4, 0xB0, 4], &[])]),
     ]));
-    res(&mut out, 24, 1, br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency><compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application></compatibility><application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness><longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware></windowsSettings></application></assembly>"#);
+    res(&mut out, 24, 1, br#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?><assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><trustInfo xmlns="urn:schemas-microsoft-com:asm.v3"><security><requestedPrivileges><requestedExecutionLevel level="asInvoker" uiAccess="false"/></requestedPrivileges></security></trustInfo><dependency><dependentAssembly><assemblyIdentity type="win32" name="Microsoft.Windows.Common-Controls" version="6.0.0.0" processorArchitecture="*" publicKeyToken="6595b64144ccf1df" language="*"/></dependentAssembly></dependency><compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1"><application><supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/></application></compatibility><application xmlns="urn:schemas-microsoft-com:asm.v3"><windowsSettings><dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware><dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness><longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware></windowsSettings></application></assembly>"#);
     let p = Path::new(&env::var("OUT_DIR").unwrap()).join("stix.res");
     fs::write(&p, out).unwrap();
     println!("cargo:rustc-link-arg-bins={}", p.display());

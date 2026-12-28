@@ -1,0 +1,21 @@
+# Changelog
+
+What changed in each version of Stix, newest first.
+
+## 1.0 (2026-12-27)
+
+The first public version.
+
+### Capture
+
+- Press Print Screen, drag an area, then copy, save, print or pin it to the screen, or search for it with Google.
+- Works across several screens. The one with the pointer comes first.
+- Draw on the picture with a pen, lines, arrows, rectangles, a marker and text. The mouse wheel sets the size.
+- Move, edit, resize and recolor text after you wrote it.
+
+### App
+
+- An installer that needs no administrator, and a single file that runs without installing.
+- Options for the shortcut, save folder, file type, mouse pointer, darkness and starting with Windows.
+- A weekly look for new versions that shows what changed. You can turn it off.
+- No telemetry, no account and no uploads.

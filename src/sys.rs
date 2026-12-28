@@ -55,26 +55,46 @@ pub fn spawn(f: Box<dyn FnOnce()>) -> bool {
     unsafe extern "system" fn run(p: PVOID) -> u32 { Box::from_raw(p as *mut Box<dyn FnOnce()>)(); 0 }
     unsafe { let h = CreateThread(core::ptr::null_mut(), 0, run, Box::into_raw(Box::new(f)) as PVOID, 0, core::ptr::null_mut()); if h != 0 { CloseHandle(h); } h != 0 }
 }
-pub fn read_text(path: &str) -> Option<String> {
+pub fn read_text(path: &str) -> Option<String> { read_file(path).map(|b| String::from_utf8_lossy(&b).into_owned()) }
+pub fn read_file(path: &str) -> Option<Vec<u8>> {
     unsafe {
         let h = CreateFileW(w(path).as_ptr(), 0x8000_0000, 1, core::ptr::null_mut(), 3, 0, 0);
         if h == -1 { return None; }
-        let mut b = vec![0u8; 16384];
+        let mut size = 0;
+        GetFileSizeEx(h, &mut size);
+        let mut b = vec![0u8; size.clamp(0, 64 << 20) as usize];
         let mut n = 0;
         let ok = ReadFile(h, b.as_mut_ptr(), b.len() as u32, &mut n, core::ptr::null_mut());
         CloseHandle(h);
         b.truncate(n as usize);
-        if ok == 0 { None } else { Some(String::from_utf8_lossy(&b).into_owned()) }
+        if ok == 0 { None } else { Some(b) }
     }
 }
-pub fn write_text(path: &str, t: &str) {
+pub fn write_file(path: &str, t: &[u8]) -> bool {
     unsafe {
         let h = CreateFileW(w(path).as_ptr(), 0x4000_0000, 0, core::ptr::null_mut(), 2, 0x80, 0);
-        if h == -1 { return; }
+        if h == -1 { return false; }
         let mut n = 0;
-        WriteFile(h, t.as_ptr(), t.len() as u32, &mut n, core::ptr::null_mut());
+        let ok = WriteFile(h, t.as_ptr(), t.len() as u32, &mut n, core::ptr::null_mut());
         CloseHandle(h);
+        ok != 0 && n as usize == t.len()
     }
+}
+pub fn file_size(path: &str) -> usize {
+    unsafe {
+        let h = CreateFileW(w(path).as_ptr(), 0, 1 | 2 | 4, core::ptr::null_mut(), 3, 0, 0);
+        if h == -1 { return 0; }
+        let mut n = 0;
+        GetFileSizeEx(h, &mut n);
+        CloseHandle(h);
+        n as usize
+    }
+}
+/// Where this copy of Stix is.
+pub fn own_path() -> String {
+    let mut b = [0u16; 1024];
+    unsafe { GetModuleFileNameW(0, b.as_mut_ptr(), 1024); }
+    from_w(&b)
 }
 pub fn exists(path: &str) -> bool { unsafe { GetFileAttributesW(w(path).as_ptr()) != u32::MAX } }
 pub fn make_dirs(path: &str) -> bool { matches!(unsafe { SHCreateDirectoryExW(0, w(path).as_ptr(), core::ptr::null()) }, 0 | 80 | 183) }

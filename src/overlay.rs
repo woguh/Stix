@@ -324,38 +324,17 @@ impl Chrome {
     }
     fn paint(&self, c: &mut Canvas, scratch: &mut Vec<u8>) {
         let s = self.s;
-        let r = self.sel;
-        if !r.empty() {
-            let wd = (1.6 * s).max(1.0).round();
-            let (l, t, rr, b) = (r.l as f32 - wd / 2.0, r.t as f32 - wd / 2.0, r.r as f32 + wd / 2.0, r.b as f32 + wd / 2.0);
-            let sticks = [[l, t, rr, t], [l, b, rr, b], [l, t, l, b], [rr, t, rr, b]];
-            for q in &sticks { c.stick(q[0], q[1], q[2], q[3], wd + 2.0 * s.max(1.0), PLUM, 0.5); }
-            for q in &sticks { c.stick(q[0], q[1], q[2], q[3], wd, WHITE, 1.0); }
-            // The logo's corner brackets, then a grip on each side long enough to pull.
-            let (rw, rh) = (r.w() as f32, r.h() as f32);
-            let (gx, gy, g) = ((15.0 * s).min(rw / 3.0), (15.0 * s).min(rh / 3.0), 8.0 * s);
-            let (cx, cy) = ((l + rr) / 2.0, (t + b) / 2.0);
-            let mut hold = vec![];
-            for (x, dx) in [(l, gx), (rr, -gx)] { for (y, dy) in [(t, gy), (b, -gy)] { hold.push([x, y, x + dx, y]); hold.push([x, y, x, y + dy]); } }
-            if rw > 80.0 * s { hold.push([cx - g, t, cx + g, t]); hold.push([cx - g, b, cx + g, b]); }
-            if rh > 80.0 * s { hold.push([l, cy - g, l, cy + g]); hold.push([rr, cy - g, rr, cy + g]); }
-            for (w, col) in [(7.0, WHITE), (4.0, PURPLE)] { for q in &hold { c.stick(q[0], q[1], q[2], q[3], w * s, col, 1.0); } }
-        }
+        if !self.sel.empty() { frame(c, self.sel, s); }
         for r in &self.boxes { dashes(c, r, s); }
         if let Some(b) = &self.brush { b.paint(c, s); }
-        let pill = |c: &mut Canvas, r: &Rect| {
-            let (x, y, w, h, e) = (r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, s.round().max(1.0));
-            c.rrect(x, y, w, h, 6.0 * s, DEEP, 1.0);
-            c.rrect(x + e, y + e, w - 2.0 * e, h - 2.0 * e, 6.0 * s - e, PLUM, 1.0);
-        };
         if let Some((r, t)) = &self.label {
-            pill(c, r);
+            pill(c, r, s);
             let y = r.t + (r.h() - text("0", Face::Bold, (13.0 * s) as i32).h) / 2;
             each_digit(t, (13.0 * s) as i32, |m, x| c.mask(m, r.l + (8.0 * s) as i32 + x, y, WHITE, 1.0));
         }
         if let Some((r, col)) = &self.caret { c.rrect(r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, r.w() as f32 / 2.0, *col, 1.0); }
         if let Some(r) = &self.hint {
-            pill(c, r);
+            pill(c, r, s);
             let m = text(HINT, Face::Ui, (14.0 * s) as i32);
             c.mask(&m, r.l + (14.0 * s) as i32, r.t + (r.h() - m.h) / 2, WHITE, 1.0);
         }
@@ -373,7 +352,7 @@ impl Chrome {
             for (btn, r) in palette(p, s) { self.button(c, btn, r, scratch); }
         }
         if let Some((r, b)) = &self.tip {
-            pill(c, r);
+            pill(c, r, s);
             let (name, key) = tip(*b).unwrap();
             let f = (13.0 * s) as i32;
             let m = text(name, Face::Ui, f);
@@ -382,7 +361,7 @@ impl Chrome {
             if !key.is_empty() { c.mask(&text(key, Face::Ui, f), r.l + (19.0 * s) as i32 + width(name, Face::Ui, f), y, MUTED, 1.0); }
         }
         if let Some(g) = &self.gauge {
-            pill(c, &g.r);
+            pill(c, &g.r, s);
             let mid = (g.r.t + g.r.b) as f32 / 2.0;
             let mut x = g.r.l + (10.0 * s) as i32;
             if g.dot > 0 { let cx = (x + g.dot / 2) as f32; c.stick(cx, mid, cx, mid, g.dot as f32, g.color, g.a); x += g.dot + (8.0 * s) as i32; }
@@ -473,6 +452,29 @@ impl Brush {
             for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] { let (n, f) = (o + 4.0 * s, o + 8.0 * s); edge(c, [cx + x * n, cy + y * n, cx + x * f, cy + y * f], w, col); }
         }
     }
+}
+/// The selection's frame: thin sticks, the logo's corner brackets, and a grip on each side long
+/// enough to pull.
+pub fn frame(c: &mut Canvas, r: Rect, s: f32) {
+    let wd = (1.6 * s).max(1.0).round();
+    let (l, t, rr, b) = (r.l as f32 - wd / 2.0, r.t as f32 - wd / 2.0, r.r as f32 + wd / 2.0, r.b as f32 + wd / 2.0);
+    let sticks = [[l, t, rr, t], [l, b, rr, b], [l, t, l, b], [rr, t, rr, b]];
+    for q in &sticks { c.stick(q[0], q[1], q[2], q[3], wd + 2.0 * s.max(1.0), PLUM, 0.5); }
+    for q in &sticks { c.stick(q[0], q[1], q[2], q[3], wd, WHITE, 1.0); }
+    let (rw, rh) = (r.w() as f32, r.h() as f32);
+    let (gx, gy, g) = ((15.0 * s).min(rw / 3.0), (15.0 * s).min(rh / 3.0), 8.0 * s);
+    let (cx, cy) = ((l + rr) / 2.0, (t + b) / 2.0);
+    let mut hold = vec![];
+    for (x, dx) in [(l, gx), (rr, -gx)] { for (y, dy) in [(t, gy), (b, -gy)] { hold.push([x, y, x + dx, y]); hold.push([x, y, x, y + dy]); } }
+    if rw > 80.0 * s { hold.push([cx - g, t, cx + g, t]); hold.push([cx - g, b, cx + g, b]); }
+    if rh > 80.0 * s { hold.push([l, cy - g, l, cy + g]); hold.push([rr, cy - g, rr, cy + g]); }
+    for (w, col) in [(7.0, WHITE), (4.0, PURPLE)] { for q in &hold { c.stick(q[0], q[1], q[2], q[3], w * s, col, 1.0); } }
+}
+/// The small dark label that shows the selection's size.
+pub fn pill(c: &mut Canvas, r: &Rect, s: f32) {
+    let (x, y, w, h, e) = (r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, s.round().max(1.0));
+    c.rrect(x, y, w, h, 6.0 * s, DEEP, 1.0);
+    c.rrect(x + e, y + e, w - 2.0 * e, h - 2.0 * e, 6.0 * s - e, PLUM, 1.0);
 }
 fn ease(t: f32) -> f32 { let u = 1.0 - t; 1.0 - u * u * u }
 const HINT: &str = "Drag to select an area. Enter takes the whole screen, Esc cancels.";
@@ -619,9 +621,7 @@ impl Overlay {
     pub fn warm(&self) { let p = cursor_pos(); width(HINT, Face::Ui, (14.0 * monitor_at(p.x, p.y).2).round() as i32); }
     /// Shows the frozen desktop on top of everything.
     pub fn show(&mut self, set: &Settings) {
-        let mut anim = 1i32;
-        unsafe { SystemParametersInfoW(0x1042, 0, &mut anim as *mut _ as PVOID, 0); }
-        self.reset(set, anim != 0);
+        self.reset(set, animations());
         let p = cursor_pos();
         self.mouse = (p.x - self.ox, p.y - self.oy);
         self.open = true;
@@ -1219,6 +1219,8 @@ pub mod probe {
         o.open = true;
         o
     }
+    /// Replaces the made-up desktop with another picture.
+    pub fn desktop(o: &mut Overlay, f: impl FnOnce(&mut Canvas)) { let (w, h) = (o.w, o.h); f(&mut Canvas::new(o.shot.as_mut().unwrap().px_mut(), w, h)); }
     pub fn drag(o: &mut Overlay, a: (i32, i32), b: (i32, i32), n: i32) {
         o.down(a.0, a.1);
         for i in 1..=n { o.moved(a.0 + (b.0 - a.0) * i / n, a.1 + (b.1 - a.1) * i / n); o.frame(0.006); }

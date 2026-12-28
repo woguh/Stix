@@ -1,0 +1,40 @@
+# Changing the number in release.txt on main builds Stix and publishes a release, with the notes for
+# that version from CHANGELOG.md. It can also be started by hand from the Actions tab.
+name: Release
+on:
+  push:
+    branches: [main]
+    paths: [release.txt]
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Read the version and its notes
+        run: |
+          $version = Get-Content release.txt | Where-Object { $_ -match '^\d' } | Select-Object -First 1
+          if ("$version" -notmatch '^\d+\.\d+(\.\d+)?$') { throw "release.txt needs a version such as 1.0 or 1.0.1, not '$version'." }
+          $notes = [regex]::Match((Get-Content CHANGELOG.md -Raw -Encoding utf8), "(?ms)^## $([regex]::Escape($version)) [^\n]*\n(.*?)(?=^## |\z)").Groups[1].Value.Trim()
+          if (-not $notes) { throw "CHANGELOG.md has no notes for $version. Add a '## $version (date)' section." }
+          gh release view "v$version" *> $null
+          if ($LASTEXITCODE -eq 0) { throw "Stix $version is already published. Raise the number in release.txt." }
+          Set-Content "$env:RUNNER_TEMP/notes.md" $notes -Encoding utf8
+          "VERSION=$version" >> $env:GITHUB_ENV
+          exit 0
+      - name: Test
+        run: cargo test --locked
+      - name: Build
+        run: |
+          $env:RUSTFLAGS = "--remap-path-prefix=$HOME=."
+          cargo build --release --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          # The installer is the same file. Its name is what makes it install.
+          Copy-Item target/release/stix.exe Stix.exe
+          Copy-Item target/release/stix.exe Stix-Setup.exe
+      - name: Publish
+        run: gh release create "v$env:VERSION" Stix-Setup.exe Stix.exe --title "Stix $env:VERSION" --notes-file "$env:RUNNER_TEMP/notes.md" --target $env:GITHUB_SHA

@@ -157,7 +157,6 @@ extern "system" {
     pub fn MoveFileExW(a: *const u16, b: *const u16, f: u32) -> i32;
     pub fn DeleteFileW(n: *const u16) -> i32;
     pub fn RemoveDirectoryW(n: *const u16) -> i32;
-    pub fn SetCurrentDirectoryW(n: *const u16) -> i32;
     pub fn GetTempPathW(n: u32, b: *mut u16) -> u32;
     pub fn GetCommandLineW() -> *const u16;
     pub fn OpenProcess(a: u32, inherit: i32, pid: u32) -> H;

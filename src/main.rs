@@ -51,11 +51,17 @@ impl App {
         unsafe {
             UnregisterHotKey(self.ov.hwnd, 1);
             self.taken = RegisterHotKey(self.ov.hwnd, 1, self.set.mods | 0x4000, self.set.vk) == 0;
+            // Only plain Print Screen leaves a trace when it is pressed out of Stix's reach.
+            RemoveClipboardFormatListener(self.ov.hwnd);
+            if self.listens() { AddClipboardFormatListener(self.ov.hwnd); }
         }
         self.tray(1);
         #[cfg(feature = "dev")] println!("shortcut {} taken by another app: {}", self.set.hotkey(), self.taken);
         if let Some(o) = &mut self.opt { (o.taken, o.dirty) = (self.taken, true); }
     }
+    fn listens(&self) -> bool { !self.taken && (self.set.mods, self.set.vk) == (0, 0x2C) }
+    /// The app that held the shortcut may be gone by now.
+    fn try_again(&mut self) { if self.taken { self.bind(); } }
     fn persist(&mut self) { if self.set != self.disk { self.set.save(); self.disk = self.set.clone(); } }
     fn nid(&self) -> NOTIFYICONDATAW { NOTIFYICONDATAW { size: 976, hwnd: self.ov.hwnd, id: 1, version: 4, flags: 0x20, guid: self.tag, ..Default::default() } }
     /// 0 adds the tray icon, 1 updates it, 2 removes it.
@@ -87,7 +93,7 @@ impl App {
         if self.news.busy() { return; }
         self.tell(News::Checking);
         let h = self.ov.hwnd;
-        spawn(Box::new(move || unsafe { PostMessageW(h, CHECKED, 0, Box::into_raw(Box::new(update::check())) as isize); }));
+        if !spawn(Box::new(move || unsafe { PostMessageW(h, CHECKED, 0, Box::into_raw(Box::new(update::check())) as isize); })) { self.tell(News::Offline); }
     }
     fn update_result(&mut self, n: News) {
         // Offline does not count as checked, so Stix tries again in a few hours.
@@ -127,7 +133,7 @@ impl App {
     /// Holds memory briefly for a quick second shot, then gives it back.
     fn rest_soon(&self) { unsafe { SetTimer(self.ov.hwnd, 4, 1_500, 0); } }
     fn rest(&mut self) {
-        if self.ov.open || self.opt.is_some() { return; }
+        if self.ov.open { return; }
         self.ov.free();
         gfx::forget_text();
         self.ov.warm();
@@ -141,9 +147,11 @@ fn capture() {
         if a.ov.open { return; }
         #[cfg(feature = "dev")] let t = now();
         unsafe { KillTimer(a.ov.hwnd, 4); }
-        if !a.ov.grab(a.set.pointer) { a.toast("No screenshot taken", "Windows would not let Stix read the screen. Try again in a moment."); return; }
+        if !a.ov.grab(a.set.pointer) { a.rest_soon(); a.toast("No screenshot taken", "Windows would not let Stix read the screen. Try again in a moment."); return; }
         #[cfg(feature = "dev")] let g = now();
         a.ov.show(&a.set);
+        // A menu that was open is in the picture now. Left open, it would swallow the first click.
+        unsafe { EndMenu(); }
         #[cfg(feature = "dev")] println!("grab {:.1} ms, ready {:.1} ms", (g - t) * 1e3, (now() - t) * 1e3);
     });
 }
@@ -188,6 +196,7 @@ fn carry_out(fx: Fx) {
     }
 }
 fn tray_menu() {
+    app(App::try_again);
     let Some((hwnd, key)) = app(|a| (a.ov.hwnd, if a.taken { String::new() } else { format!("\t{}", a.set.hotkey()) })) else { return };
     match menu::show(hwnd, &[(1, true, &format!("Take screenshot{key}")), (2, true, "Options"), (0, false, ""), (3, true, "Quit Stix")]) {
         // Lets the menu finish fading, so it is not in the picture.
@@ -217,6 +226,7 @@ fn window(class: &str, title: &str, wide: i32, tall: i32) -> (H, f32) {
 fn reveal(h: H) { unsafe { SetWindowPos(h, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x40); SetForegroundWindow(h); } }
 fn open_options() {
     if let Some(h) = app(|a| a.opt.as_ref().map(|o| o.hwnd)).flatten() { unsafe { ShowWindow(h, 9); SetForegroundWindow(h); } return; }
+    app(App::try_again);
     {
         let (h, s) = window("StixOptions", "Stix options", options::W, options::HT);
         let startup = settings::starts_with_windows();
@@ -249,8 +259,11 @@ fn xy(lp: isize) -> (i32, i32) { (lp as i16 as i32, (lp >> 16) as i16 as i32) }
 unsafe extern "system" fn main_proc(h: H, m: u32, wp: usize, lp: isize) -> isize {
     let (x, y) = xy(lp);
     let (x, y) = if matches!(m, 0x200..=0x203) { app(|a| a.ov.locate(h, x, y)).unwrap_or((x, y)) } else { (x, y) };
-    let open = app(|a| a.ov.open).unwrap_or(false);
+    let (open, busy) = app(|a| (a.ov.open, a.ov.busy)).unwrap_or_default();
     match m {
+        // While Windows' own window or a menu is up, the capture waits, on every screen.
+        0x21 if busy => return 4,
+        0x100..=0x109 | 0x200..=0x20E if busy => return 0,
         0x0F => {
             let mut ps = PAINTSTRUCT::default();
             BeginPaint(h, &mut ps);
@@ -263,13 +276,14 @@ unsafe extern "system" fn main_proc(h: H, m: u32, wp: usize, lp: isize) -> isize
         0x21 => if let Some(main) = app(|a| a.ov.hwnd).filter(|m| *m != h) { SetForegroundWindow(main); return 3; }
         overlay::COPIED => { app(|a| a.ov.copied(wp)); return 0; }
         0x20 if open => { if let Some(c) = app(|a| a.ov.cursor()) { set_pointer(c); return 1; } }
-        0x200 => { app(|a| a.ov.moved(x, y)); return 0; }
+        0x200 => { app(|a| { if wp & 1 == 0 { a.ov.let_go(); } a.ov.moved(x, y); }); return 0; }
         0x201 | 0x203 => { app(|a| a.ov.down(x, y)); return 0; }
         0x202 => { let fx = app(|a| a.ov.up(x, y)); run(fx.unwrap_or(Fx::None)); return 0; }
         0x205 if open => { run(Fx::Menu); return 0; }
         0x20A => { app(|a| a.ov.wheel((wp >> 16) as i16 as i32)); return 0; }
         0x100 | 0x104 if open => {
-            let fx = app(|a| a.ov.key(wp as u32, key_down(0x11), key_down(0x10)));
+            // Many keyboards type letters such as ć and @ with AltGr, which Windows reports as Ctrl and Alt.
+            let fx = app(|a| a.ov.key(wp as u32, key_down(0x11) && !key_down(0x12), key_down(0x10)));
             run(fx.unwrap_or(Fx::None));
             if m == 0x100 { return 0; }
         }
@@ -284,11 +298,15 @@ unsafe extern "system" fn main_proc(h: H, m: u32, wp: usize, lp: isize) -> isize
             }
             return 0;
         }
+        // Alt+F4, or something asking Stix to quit. Windows' own answer would destroy this window.
+        0x10 => { if open { run(Fx::Close); } else { PostQuitMessage(0); } return 0; }
         0x312 | CAPTURE => { capture(); return 0; }
+        // Something was copied.
+        0x31D => { if !open && app(|a| a.listens()).unwrap_or(false) && output::windows_took_it(h) { capture(); } return 0; }
         0x7E if open => run(Fx::Close),
         OPEN_OPTIONS => { open_options(); return 0; }
         TRAY => {
-            match lp as u32 & 0xFFFF { 0x400 | 0x401 => { PostMessageW(h, CAPTURE, 0, 0); } 0x7B => tray_menu(), 0x405 => match app(|a| a.click) { Some(Click::Options) => open_options(), _ => {} }, _ => {} }
+            match lp as u32 & 0xFFFF { 0x400 | 0x401 => { app(App::try_again); PostMessageW(h, CAPTURE, 0, 0); } 0x7B => tray_menu(), 0x405 => match app(|a| a.click) { Some(Click::Options) => open_options(), _ => {} }, _ => {} }
             return 0;
         }
         CHECKED => { let n = *Box::from_raw(lp as *mut News); app(|a| a.update_result(n)); return 0; }

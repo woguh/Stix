@@ -2,6 +2,32 @@
 use crate::{gfx::Image, helper, sys::*, win::*};
 use core::ptr::null;
 
+/// Opens the clipboard, which another program can hold for a moment.
+unsafe fn clipboard(hwnd: H) -> bool { (0..100).any(|i| OpenClipboard(hwnd) != 0 || { Sleep(if i < 20 { 5 } else { 10 }); false }) }
+/// Whether Print Screen was just pressed over an app that Windows keeps Stix away from. Keys pressed
+/// in an app with administrator rights, such as Task Manager, are hidden from ordinary ones, so the
+/// shortcut never arrives. Windows then takes its own picture: all screens, belonging to no app.
+pub fn windows_took_it(hwnd: H) -> bool {
+    unsafe {
+        if GetClipboardOwner() != 0 || !out_of_reach(GetForegroundWindow()) || !clipboard(hwnd) { return false; }
+        // The start of a BITMAP: type and width, then height.
+        let mut b = [0i64; 4];
+        let all = EnumClipboardFormats(0) == 2 && GetObjectW(GetClipboardData(2), 32, b.as_mut_ptr() as PVOID) != 0
+            && ((b[0] >> 32) as i32, b[1] as i32) == (GetSystemMetrics(78), GetSystemMetrics(79));
+        CloseClipboard();
+        all
+    }
+}
+/// Whether a window belongs to an app with more rights than Stix has.
+unsafe fn out_of_reach(h: H) -> bool {
+    let mut pid = 0;
+    if h == 0 || GetWindowThreadProcessId(h, &mut pid) == 0 { return false; }
+    let p = OpenProcess(0x10, 0, pid);
+    if p != 0 { CloseHandle(p); }
+    p == 0
+}
+
+/// Puts a picture on the clipboard. False if another program would not let go of it.
 pub fn copy(hwnd: H, img: &Image) -> bool {
     unsafe {
         let n = img.px.len() * 4;
@@ -13,19 +39,9 @@ pub fn copy(hwnd: H, img: &Image) -> bool {
         let row = img.w as usize;
         for (i, r) in img.px.chunks(row).rev().enumerate() { core::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, p.add(40 + i * row * 4), row * 4); }
         GlobalUnlock(g);
-        // Another program can hold the clipboard for a moment.
-        for _ in 0..20 {
-            if OpenClipboard(hwnd) != 0 {
-                EmptyClipboard();
-                let ok = SetClipboardData(8, g) != 0;
-                CloseClipboard();
-                if !ok { GlobalFree(g); }
-                return ok;
-            }
-            Sleep(5);
-        }
-        GlobalFree(g);
-        false
+        let ok = clipboard(hwnd) && { EmptyClipboard(); let ok = SetClipboardData(8, g) != 0; CloseClipboard(); ok };
+        if !ok { GlobalFree(g); }
+        ok
     }
 }
 

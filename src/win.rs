@@ -52,6 +52,7 @@ extern "system" {
     pub fn GetClassNameW(h: H, s: *mut u16, n: i32) -> i32;
     pub fn GetLayeredWindowAttributes(h: H, key: *mut u32, a: *mut u8, f: *mut u32) -> i32;
     pub fn SetForegroundWindow(h: H) -> i32;
+    pub fn GetForegroundWindow() -> H;
     pub fn AllowSetForegroundWindow(pid: u32) -> i32;
     pub fn EnableWindow(h: H, on: i32) -> i32;
     pub fn MsgWaitForMultipleObjectsEx(n: u32, h: *const H, ms: u32, wake: u32, f: u32) -> u32;
@@ -100,6 +101,11 @@ extern "system" {
     pub fn LoadImageW(i: H, n: usize, t: u32, w: i32, h: i32, f: u32) -> H;
     pub fn TrackPopupMenu(m: H, f: u32, x: i32, y: i32, r: i32, h: H, rc: *const RECT) -> i32;
     pub fn DestroyMenu(m: H) -> i32;
+    pub fn AddClipboardFormatListener(h: H) -> i32;
+    pub fn RemoveClipboardFormatListener(h: H) -> i32;
+    pub fn GetClipboardOwner() -> H;
+    pub fn EnumClipboardFormats(f: u32) -> u32;
+    pub fn EndMenu() -> i32;
     pub fn OpenClipboard(h: H) -> i32;
     pub fn GetClipboardData(f: u32) -> H;
     pub fn CreateWindowStationW(n: *const u16, f: u32, a: u32, s: PVOID) -> H;
@@ -118,6 +124,7 @@ extern "system" {
 }
 #[link(name = "gdi32")]
 extern "system" {
+    pub fn GetObjectW(h: H, n: i32, out: PVOID) -> i32;
     pub fn CreateCompatibleDC(dc: H) -> H;
     pub fn DeleteDC(dc: H) -> i32;
     pub fn CreateDIBSection(dc: H, bi: *const BITMAPINFOHEADER, u: u32, bits: *mut PVOID, sec: H, off: u32) -> H;

@@ -592,7 +592,7 @@ struct View { hwnd: H, dc: H, r: Rect, s: f32, ready: bool }
 
 pub struct Overlay {
     pub hwnd: H, wdc: H, pub open: bool, views: Vec<View>, turn: usize, ox: i32, oy: i32, w: i32, h: i32, shot: Option<Dib>, strip: Option<Dib>,
-    sel: Rect, mode: Mode, tool: Option<Tool>, pub color: u8, pub thick: i32, gauge: Option<Tool>, spin: i32, pointer: usize, busy: bool,
+    sel: Rect, mode: Mode, tool: Option<Tool>, pub color: u8, pub thick: i32, gauge: Option<Tool>, spin: i32, pointer: usize, pub busy: bool,
     /// The note whose box is showing, the one opened for editing, the one being dragged (`None` is
     /// the one being typed), and the mark that scrolling is changing.
     picked: Option<usize>, editing: Option<(usize, Item)>, held: Option<(Option<usize>, Item)>, run: Option<usize>, items: Vec<Item>, undos: Vec<Op>, redos: Vec<Op>, cur: Option<Item>,
@@ -602,6 +602,8 @@ pub struct Overlay {
     /// The magnifier: whether it is up, how far it has appeared, for how long the pointer has been
     /// slow, and where that was last looked at.
     lens: bool, lens_t: f32, slow: u8, pace: (i32, i32),
+    /// The first half of a character that Windows sends in two, such as an emoji.
+    half: u32,
     mouse: (i32, i32), dim: u32, tiles: Tiles, last: Chrome, scratch: Vec<u8>, full: bool,
     /// What reached the screen, for tests and pictures.
     #[cfg(any(test, feature = "dev"))] view: Vec<u32>,
@@ -612,7 +614,7 @@ impl Overlay {
     pub fn new(hwnd: H) -> Self {
         Overlay { hwnd, wdc: if hwnd != 0 { unsafe { GetDC(hwnd) } } else { 0 }, open: false, views: vec![], turn: 0, ox: 0, oy: 0, w: 0, h: 0, shot: None, strip: None, sel: Rect::default(), mode: Mode::Idle,
             tool: None, color: 0, thick: 4, gauge: None, spin: 0, pointer: 32512, busy: false, picked: None, editing: None, held: None, run: None, items: vec![], undos: vec![], redos: vec![], cur: None, hover: None, pressed: None, pal: false, tip_on: false, caret_on: true, bars_t: 0.0,
-            motion: true, behind: vec![], aiming: false, lens: false, lens_t: 0.0, slow: 0, pace: (0, 0),
+            motion: true, behind: vec![], aiming: false, lens: false, lens_t: 0.0, slow: 0, pace: (0, 0), half: 0,
             mouse: (0, 0), dim: 115, tiles: Tiles::new(1, 1), last: Chrome::default(), scratch: vec![], full: false, #[cfg(any(test, feature = "dev"))] view: vec![], #[cfg(any(test, feature = "dev"))] keys: vec![] }
     }
     /// Gives back everything a capture needed, including the window's own surface.
@@ -1174,6 +1176,12 @@ impl Overlay {
             }
         }
     }
+    /// Ends a drag whose release never arrived, because something else took the pointer meanwhile.
+    pub fn let_go(&mut self) {
+        if self.mode == Mode::Idle && self.pressed.is_none() { return; }
+        self.pressed = None;
+        self.up(self.mouse.0, self.mouse.1);
+    }
     pub fn up(&mut self, x: i32, y: i32) -> Fx {
         self.moved(x, y);
         let was = self.mode;
@@ -1293,6 +1301,7 @@ impl Overlay {
         if self.cur.is_some() {
             self.mark_cur();
             self.cur = None;
+            unsafe { KillTimer(self.hwnd, 3); }
             if let Some((at, old)) = self.editing.take() { self.mark(&old); self.items.insert(at, old); }
             return;
         }
@@ -1303,8 +1312,8 @@ impl Overlay {
         (self.picked, self.run) = (None, None);
         if let Some(o) = self.redos.pop() { let back = self.apply(o); self.undos.push(back); }
     }
-    /// Records how to reverse what just happened.
-    fn did(&mut self, reverse: Op) { self.undos.push(reverse); self.redos.clear(); }
+    /// Records how to reverse what just happened, which also ends a run of changes to one mark.
+    fn did(&mut self, reverse: Op) { self.undos.push(reverse); self.redos.clear(); self.run = None; }
     /// Carries out a step and returns its opposite.
     fn apply(&mut self, o: Op) -> Op {
         match o {
@@ -1323,6 +1332,9 @@ impl Overlay {
     fn typing(&self) -> bool { self.cur.as_ref().is_some_and(|i| i.kind == Tool::Text) }
     pub fn char(&mut self, c: u32) {
         if !self.typing() { return; }
+        let first = core::mem::take(&mut self.half);
+        if c >> 10 == 0x36 { self.half = c; return; }
+        let c = if c >> 10 == 0x37 && first != 0 { 0x1_0000 + ((first & 0x3FF) << 10 | c & 0x3FF) } else { c };
         self.mark_cur();
         let i = self.cur.as_mut().unwrap();
         match c { 8 => { i.text.pop(); } 13 => i.text.push('\n'), c if c >= 32 && c != 127 => i.text.extend(char::from_u32(c)), _ => {} }
@@ -1373,7 +1385,7 @@ impl Overlay {
         }
         Fx::None
     }
-    fn whole_screen(&mut self) { if self.items.is_empty() { self.sel = self.mon(self.mouse.0, self.mouse.1).0; } }
+    fn whole_screen(&mut self) { if self.items.is_empty() && self.cur.is_none() && self.mode == Mode::Idle { self.sel = self.mon(self.mouse.0, self.mouse.1).0; } }
 }
 
 /// Waits for the other thread to finish with the picture. Nearly always done long before.
@@ -1785,6 +1797,17 @@ mod tests {
             let mut o = overlay(640, 420, s);
             for step in 0..320 {
                 let r = sel(&o);
+                match any(24) {
+                    0 | 1 if !r.empty() && !o.typing() => { o.tool = Some(Tool::Text); let (x, y) = (r.l + any(r.w()), r.t + any(r.h())); o.down(x, y); o.up(x, y); }
+                    2 | 3 => for _ in 0..any(5) { o.char([0x41, 0x67, 8, 13, 0x20, 0xD83D, 0xDE00, 0x107][any(8) as usize]); },
+                    4 => { o.key(0x59, true, false); }
+                    5 => { o.key(0x2E, false, false); }
+                    6 => { o.act(Btn::Swatch(any(7) as u8)); }
+                    7 => o.let_go(),
+                    8 => { o.key(0x41, true, false); }
+                    9 => { o.act(Btn::Color); }
+                    _ => {}
+                }
                 if any(20) == 0 { windows_are(&mut o, &[Rect::new(40, 30, 300, 260), Rect::new(0, 0, 640, 380)]); }
                 o.keys = [vec![], vec![], vec![0x11], vec![0x20]][any(4) as usize].clone();
                 if any(5) == 0 { o.moved(o.mouse.0, o.mouse.1); o.timer(9); o.timer(9); }
@@ -1807,8 +1830,56 @@ mod tests {
                     assert!(a.px == full_repaint(&mut o).px, "seed {seed} step {step}: stale pixels, {:?}", o.mode);
                 }
                 if any(3) > 0 { let (x, y) = o.mouse; o.up(x, y); }
+                // Now and then: undoing everything and doing it again brings back the same picture.
+                if step % 16 == 15 && !r.empty() {
+                    o.let_go();
+                    o.commit();
+                    let (want, n) = (o.crop().px, o.undos.len());
+                    while !o.undos.is_empty() { o.undo(); }
+                    assert!(o.items.is_empty(), "seed {seed} step {step}: {} marks left after undoing all", o.items.len());
+                    for _ in 0..n { o.redo(); }
+                    assert!(o.crop().px == want, "seed {seed} step {step}: undo and redo changed the picture");
+                }
             }
         }
+    }
+    #[test]
+    fn a_lost_release_ends_the_drag() {
+        let mut o = overlay(640, 420, 1.0);
+        o.down(100, 100); o.moved(300, 250);
+        // Another window took the pointer; it comes back with no button held.
+        o.let_go(); o.moved(500, 400);
+        assert_eq!((o.mode, sel(&o)), (Mode::Idle, Rect::new(100, 100, 301, 251)));
+        o.let_go();
+        assert_eq!(o.mode, Mode::Idle);
+    }
+    #[test]
+    fn emoji_arrive_in_two_halves() {
+        let mut o = overlay(640, 420, 1.0);
+        o.down(50, 50); o.moved(500, 350); o.up(500, 350);
+        o.act(Btn::Tool(Tool::Text)); o.down(100, 100); o.up(100, 100);
+        for c in [0x41, 0xD83D, 0xDE00, 0x107, 0xDE00, 0xD83D, 0x42] { o.char(c); }
+        assert_eq!(o.cur.as_ref().unwrap().text, "A\u{1F600}\u{107}B");
+        o.char(8); o.char(8); o.char(8);
+        assert_eq!(o.cur.as_ref().unwrap().text, "A");
+        // While typing, Ctrl+A leaves the selection alone.
+        let r = sel(&o); o.key(0x41, true, false); assert_eq!(sel(&o), r);
+    }
+    #[test]
+    fn a_change_after_deleting_is_its_own_step() {
+        let mut o = overlay(640, 420, 1.0);
+        o.down(50, 50); o.moved(600, 400); o.up(600, 400);
+        for y in [100, 200] { o.tool = Some(Tool::Line); o.down(100, y); o.moved(300, y); o.up(300, y); }
+        o.tool = None;
+        o.moved(200, 100); o.wheel(120); o.picked = Some(0);
+        o.key(0x2E, false, false);
+        let before = o.items[0].thick;
+        o.moved(200, 200); o.wheel(120);
+        assert_ne!(o.items[0].thick, before);
+        o.undo();
+        assert_eq!(o.items[0].thick, before);
+        o.undo();
+        assert_eq!(o.items.len(), 2);
     }
     #[test]
     fn tiles_merge_and_clear() {

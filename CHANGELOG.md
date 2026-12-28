@@ -2,6 +2,15 @@
 
 What changed in each version of Stix, newest first.
 
+## 1.3.1 (2026-12-28)
+
+- Print Screen works while Task Manager, or another app running as administrator, is in front.
+- Alt+F4 during a capture closes the capture. Before, it closed all of Stix.
+- Letters typed with AltGr, such as ć and ż, no longer trigger shortcuts, and emoji can be typed on a screenshot.
+- If another app had your shortcut and has since closed, clicking Stix in the tray takes the shortcut back.
+- Smaller fixes: drawing no longer sticks to the pointer after an interruption, an open menu no longer takes the first click of a capture, and clicks on a second screen no longer lose the selection while Save as is open.
+- Lighter: pinned screenshots take half the memory, and a capture's memory is freed even while Options is open.
+
 ## 1.3 (2026-12-28)
 
 - Click a window to select exactly that window. The one under the pointer gets an outline.

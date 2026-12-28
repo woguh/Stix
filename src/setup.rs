@@ -96,7 +96,7 @@ fn install(startup: bool, desktop: bool, options: bool) -> Result<(), String> {
     if !stop(None) { delete(&new); return Err("Stix is still open. Quit it from the tray first.".into()); }
     if !patient(|| unsafe { MoveFileExW(w(&new).as_ptr(), w(&p.exe).as_ptr(), 1 | 8) != 0 }) { delete(&new); start(&p, options); return Err("Windows blocked replacing the old version.".into()); }
     let had = p.made_desktop();
-    if !shortcut(&p.menu, &p) { return Err("Windows blocked adding Stix to the Start menu.".into()); }
+    let listed = shortcut(&p.menu, &p);
     if desktop { shortcut(&p.desk, &p); } else if had { delete(&p.desk); }
     settings::set_starts_with_windows(startup.then_some(&p.exe));
     let owner = REPO.trim_end_matches('/').rsplit('/').nth(1).unwrap_or(NAME);
@@ -104,7 +104,7 @@ fn install(startup: bool, desktop: bool, options: bool) -> Result<(), String> {
         ("UninstallString", &format!("\"{}\" /uninstall", p.exe)), ("QuietUninstallString", &format!("\"{}\" /uninstall /S", p.exe)), ("Desktop", if desktop { "1" } else { "0" })] { settings::reg_set(&p.key, k, v); }
     for (k, v) in [("EstimatedSize", kb(me.len())), ("NoModify", 1), ("NoRepair", 1)] { settings::reg_set_number(&p.key, k, v); }
     start(&p, options);
-    Ok(())
+    if listed { Ok(()) } else { Err("Stix is installed, but Windows blocked adding it to the Start menu.".into()) }
 }
 /// Starts the installed Stix, with its Options open if that is where the update began.
 fn start(p: &Places, options: bool) { if exists(&p.exe) { unsafe { ShellExecuteW(0, w("open").as_ptr(), w(&p.exe).as_ptr(), w(if options { OPTIONS } else { "" }).as_ptr(), w(&p.dir).as_ptr(), 1); } } }

@@ -2,6 +2,15 @@
 
 What changed in each version of Stix, newest first.
 
+## 1.3 (2026-12-28)
+
+- Click a window to select exactly that window. The one under the pointer gets an outline.
+- Redact: press B and drag over anything private. The picture holds only solid black there.
+- A magnifier comes up when you slow down to line up an edge, and leaves when you let go.
+- Move any drawing, not just text: drag it with no tool selected, or hold Ctrl. Click one to nudge it with the arrow keys or delete it.
+- Hold Space while selecting to slide the whole selection.
+- Smaller and faster: the app file is about a tenth smaller, and typing text and drawing with thick markers take about half the time or less.
+
 ## 1.2.1 (2026-12-27)
 
 - The box around text is a fine, thin dashed line, so it no longer competes with the words.

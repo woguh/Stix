@@ -5,11 +5,35 @@ use std::{path::Path, time::Instant};
 
 pub fn run() -> bool {
     let a: Vec<String> = std::env::args().collect();
-    match a.get(1).map(String::as_str) { Some("--scenes") => scenes(Path::new(&a[2])), Some("--bench") => bench(), Some("--heavy") => heavy(), Some("--open") => opening(), Some("--hash") => hashes(), Some("--fetch") => fetch(), Some("--readme") => readme(Path::new(&a[2])), Some("--clip") => clip(), Some("--big") => bench_big(), _ => return false }
+    match a.get(1).map(String::as_str) { Some("--scenes") => scenes(Path::new(&a[2])), Some("--bench") => bench(), Some("--heavy") => heavy(), Some("--extras") => extras(), Some("--open") => opening(), Some("--hash") => hashes(), Some("--fetch") => fetch(), Some("--readme") => readme(Path::new(&a[2])), Some("--clip") => clip(), Some("--gifs") => crate::clips::all(Path::new(&a[2])), Some("--big") => bench_big(), _ => return false }
     true
 }
 fn scenes(dir: &Path) {
     let save = |n: &str, i: &Image| output::save(&dir.join(n).to_string_lossy(), i).unwrap();
+    for s in [1.0, 1.5] {
+        let r = crate::raster::Rect::new;
+        let k = |v: i32| (v as f32 * s) as i32;
+        let mut o = overlay(k(960), k(560), s);
+        windows_are(&mut o, &[r(k(130), k(120), k(760), k(470))]);
+        o.moved(k(400), k(300)); o.frame(1.0);
+        save(&format!("n1-window-{s}.png"), &picture(&o));
+        o.down(k(200), k(120));
+        for i in 1..9 { o.moved(k(200 + i * 52), k(120 + i * 30)); }
+        o.timer(9); o.timer(9); o.timer(9); o.frame(1.0);
+        save(&format!("n2-magnifier-{s}.png"), &picture(&o));
+        o.up(k(616), k(360)); o.frame(1.0);
+        tool(&mut o, Tool::Redact, 0, 4); drag(&mut o, (k(260), k(170)), (k(420), k(200)), 5);
+        o.down(k(300), k(250)); o.moved(k(470), k(290)); o.frame(1.0);
+        save(&format!("n3-redact-{s}.png"), &picture(&o));
+        o.up(k(470), k(290)); o.frame(1.0);
+        tool(&mut o, Tool::Arrow, 0, 5); drag(&mut o, (k(560), k(300)), (k(490), k(200)), 5);
+        no_tool(&mut o); o.moved(k(500), k(214)); o.frame(1.0);
+        save(&format!("n4-move-{s}.png"), &picture(&o));
+        hover(&mut o, Btn::Tool(Tool::Redact));
+        save(&format!("n5-tip-{s}.png"), &picture(&o));
+        no_tool(&mut o); o.moved(5, 5); o.key(0x27, false, true); o.frame(1.0);
+        save(&format!("n6-keys-{s}.png"), &picture(&o));
+    }
     let mut o = overlay(1280, 800, 1.0);
     o.frame(1.0);
     save("1-start.png", &picture(&o));
@@ -205,6 +229,31 @@ fn fetch() {
     println!("{r:?}: {:?} bytes in {:.0} ms", f.as_ref().map(|f| f.len()), t.elapsed().as_secs_f64() * 1e3);
     if let (Some(f), Some(to)) = (f, std::env::args().nth(2)) { std::fs::write(to, f).unwrap(); }
     println!("a release that isn't there: {:?}", crate::update::fetch(&crate::update::Release::made_up("99.9")).map(|f| f.len()));
+}
+/// What came with 1.3: finding windows, the magnifier, black boxes and moving marks.
+fn extras() {
+    use crate::raster::Rect;
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let show = |n: &str, mut v: Vec<f64>| { v.sort_by(f64::total_cmp); println!("{n:<34} median {:6.2} ms   p99 {:6.2} ms   worst {:6.2} ms", v[v.len() / 2], v[v.len() * 99 / 100], v[v.len() - 1]); };
+    let start = || { let mut o = overlay(5120, 1440, 1.0); drag(&mut o, (100, 60), (2500, 1400), 4); o };
+    show("finding every window", (0..200).map(|_| { let t = Instant::now(); std::hint::black_box(crate::win::windows(0)); ms(t) }).collect());
+    let mut o = overlay(5120, 1440, 1.0);
+    windows_are(&mut o, &[Rect::new(300, 200, 1700, 1200), Rect::new(0, 0, 2560, 1392)]); o.frame(1.0);
+    show("frame: pointing at windows", (0..300).map(|i| { let t = Instant::now(); o.moved(if i / 5 % 2 == 0 { 250 } else { 350 } + i % 5, 600); o.frame(0.006); ms(t) }).collect());
+    o.down(300, 300); o.moved(1200, 900); for _ in 0..3 { o.timer(9); } o.frame(1.0);
+    show("frame: dragging, magnifier up", (0..1000).map(|i| { let t = Instant::now(); o.moved(1200 + i % 300, 900 + i % 200); o.frame(0.006); ms(t) }).collect());
+    o.up(1500, 1000); o.frame(1.0);
+    show("frame: resizing, magnifier up", { let r = sel(&o); o.down(r.r, 600); for _ in 0..3 { o.timer(9); } (0..1000).map(|i| { let t = Instant::now(); o.moved(r.r + i % 300, 600); o.frame(0.006); ms(t) }).collect() });
+    let mut o = start(); tool(&mut o, Tool::Redact, 0, 4); o.down(300, 300);
+    show("frame: drawing a black box", (0..1000).map(|i| { let t = Instant::now(); o.moved(900 + i, 600 + i % 700); o.frame(0.006); ms(t) }).collect());
+    o.up(1899, 1000); no_tool(&mut o); o.down(600, 500);
+    show("frame: moving a black box", (0..500).map(|i| { let t = Instant::now(); o.moved(610 + i % 200, 510 + i % 90); o.frame(0.006); ms(t) }).collect());
+    let mut o = start(); tool(&mut o, Tool::Arrow, 0, 10); drag(&mut o, (400, 400), (1400, 1000), 5); no_tool(&mut o); o.down(900, 700);
+    show("frame: moving a long arrow", (0..500).map(|i| { let t = Instant::now(); o.moved(910 + i % 200, 710 + i % 90); o.frame(0.006); ms(t) }).collect());
+    let mut o = start(); tool(&mut o, Tool::Pen, 0, 6); o.down(1300, 700);
+    for i in 0..3000 { let a = i as f32 * 0.03; o.moved(1300 + (a.cos() * (100.0 + a * 4.0)) as i32, 700 + (a.sin() * (100.0 + a * 4.0)) as i32); }
+    o.up(1300, 700); no_tool(&mut o); o.frame(1.0); o.down(1300, 700);
+    show("frame: moving a 3000-point stroke", (0..200).map(|i| { let t = Instant::now(); o.moved(1310 + i % 100, 710 + i % 60); o.frame(0.006); ms(t) }).collect());
 }
 /// The heaviest things anyone could reasonably do.
 fn heavy() {

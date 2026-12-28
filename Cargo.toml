@@ -17,8 +17,9 @@ repository = "https://github.com/woguh/Stix"
 dev = []
 
 [profile.release]
-# Two rather than "s": a little larger, but the capture screen draws about five times faster.
-opt-level = 2
+# Small, because most of Stix waits or runs once. The few loops that draw the capture screen are
+# written to be fast whatever this says: see `Lanes` in src/raster.rs.
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
 panic = "abort"

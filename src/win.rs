@@ -46,6 +46,11 @@ extern "system" {
     pub fn SetWindowPos(h: H, after: H, x: i32, y: i32, w: i32, hh: i32, f: u32) -> i32;
     pub fn GetWindowRect(h: H, r: *mut RECT) -> i32;
     pub fn GetClientRect(h: H, r: *mut RECT) -> i32;
+    pub fn EnumWindows(f: unsafe extern "system" fn(H, isize) -> i32, p: isize) -> i32;
+    pub fn IsWindowVisible(h: H) -> i32;
+    pub fn IsIconic(h: H) -> i32;
+    pub fn GetClassNameW(h: H, s: *mut u16, n: i32) -> i32;
+    pub fn GetLayeredWindowAttributes(h: H, key: *mut u32, a: *mut u8, f: *mut u32) -> i32;
     pub fn SetForegroundWindow(h: H) -> i32;
     pub fn AllowSetForegroundWindow(pid: u32) -> i32;
     pub fn EnableWindow(h: H, on: i32) -> i32;
@@ -198,6 +203,7 @@ extern "system" {
 extern "system" {
     pub fn DwmFlush() -> i32;
     pub fn DwmSetWindowAttribute(h: H, a: u32, p: *const c_void, n: u32) -> i32;
+    pub fn DwmGetWindowAttribute(h: H, a: u32, p: PVOID, n: u32) -> i32;
 }
 #[link(name = "shcore")]
 extern "system" { pub fn GetDpiForMonitor(m: H, t: i32, x: *mut u32, y: *mut u32) -> i32; }
@@ -276,6 +282,31 @@ pub fn monitors() -> Vec<RECT> {
     let mut v = Vec::new();
     unsafe { EnumDisplayMonitors(0, core::ptr::null(), add, &mut v as *mut Vec<RECT> as isize); }
     v
+}
+/// Where every window that can be seen is, the topmost first, without the desktop itself and `skip`.
+pub fn windows(skip: H) -> Vec<RECT> {
+    unsafe extern "system" fn add(h: H, out: isize) -> i32 {
+        let (skip, out) = &mut *(out as *mut (H, Vec<RECT>));
+        if h == *skip || IsWindowVisible(h) == 0 || IsIconic(h) != 0 { return 1; }
+        let style = GetWindowLongPtrW(h, -20);
+        // Some are there but can't be seen: hidden by Windows, let clicks through, or are see-through.
+        let mut hidden = 0u32;
+        DwmGetWindowAttribute(h, 14, &mut hidden as *mut _ as PVOID, 4);
+        let (mut key, mut alpha, mut flags) = (0, 255, 0);
+        if style & 0x8_0000 != 0 { GetLayeredWindowAttributes(h, &mut key, &mut alpha, &mut flags); }
+        if hidden != 0 || style & 0x20 != 0 || (flags & 2 != 0 && alpha == 0) { return 1; }
+        let mut name = [0u16; 16];
+        GetClassNameW(h, name.as_mut_ptr(), 16);
+        if matches!(from_w(&name).as_str(), "Progman" | "WorkerW") { return 1; }
+        // What is seen of it, without the invisible border that Windows puts around for resizing.
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(h, 9, &mut r as *mut _ as PVOID, 16) != 0 { GetWindowRect(h, &mut r); }
+        if r.r - r.l >= 16 && r.b - r.t >= 16 { out.push(r); }
+        1
+    }
+    let mut v = (skip, Vec::new());
+    unsafe { EnumWindows(add, &mut v as *mut (H, Vec<RECT>) as isize); }
+    v.1
 }
 /// The monitor holding a screen point: (whole area, work area, scale).
 pub fn monitor_at(x: i32, y: i32) -> (RECT, RECT, f32) {

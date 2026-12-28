@@ -24,21 +24,28 @@ pub struct Image { pub w: i32, pub h: i32, pub px: Vec<u32> }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Face { Ui, Bold, Note }
 
-struct Engine { dc: H, fonts: Vec<(Face, i32, H)>, dib: Option<Dib>, masks: Vec<(String, Face, i32, Rc<Mask>)> }
-local!(ENGINE: Engine = Engine { dc: 0, fonts: Vec::new(), dib: None, masks: Vec::new() });
+/// The canvas for new text is black between uses. `curve` is what `shrink` looks brightness up in.
+struct Engine { dc: H, fonts: Vec<(Face, i32, H)>, dib: Option<Dib>, curve: Vec<u8>, masks: Vec<(String, Face, i32, Rc<Mask>)>, widths: Vec<(String, Face, i32, i32)> }
+local!(ENGINE: Engine = Engine { dc: 0, fonts: Vec::new(), dib: None, curve: Vec::new(), masks: Vec::new(), widths: Vec::new() });
+/// How many times larger text of this height is drawn first, so that small text comes out smooth.
+fn fineness(px: i32) -> i32 { if px <= 48 { 4 } else if px <= 110 { 2 } else { 1 } }
 
 /// Drops cached text while Stix sits idle, except the smallest pieces, such as the digits of a size.
 pub fn forget_text() { ENGINE.with(|e| {
     let e = &mut *e.borrow_mut();
-    e.masks.retain(|m| m.0.len() <= 8 && m.2 <= 24);
-    let extra = e.masks.len().saturating_sub(24);
-    e.masks.drain(..extra);
-    e.masks.shrink_to_fit();
+    fn few<T>(v: &mut Vec<(String, Face, i32, T)>) {
+        v.retain(|m| m.0.len() <= 8 && m.2 <= 24);
+        let extra = v.len().saturating_sub(24);
+        v.drain(..extra);
+        v.shrink_to_fit();
+    }
+    few(&mut e.masks);
+    few(&mut e.widths);
 }) }
 /// Drops what is only needed to draw new text.
 pub fn forget_fonts() { ENGINE.with(|e| {
     let e = &mut *e.borrow_mut();
-    e.dib = None;
+    (e.dib, e.curve) = (None, Vec::new());
     unsafe { if e.dc != 0 { DeleteDC(e.dc); e.dc = 0; } for f in core::mem::take(&mut e.fonts) { DeleteObject(f.2); } }
 }) }
 
@@ -49,15 +56,26 @@ pub fn text(s: &str, face: Face, px: i32) -> Rc<Mask> {
         if let Some(m) = e.masks.iter().find(|m| m.2 == px && m.1 == face && m.0 == s) { return m.3.clone(); }
         // Big notes make big masks, so the oldest go once they add up.
         while e.masks.len() > 96 || (e.masks.len() > 8 && e.masks.iter().map(|m| m.3.a.len()).sum::<usize>() > 6 << 20) { e.masks.remove(0); }
-        let fine = if px <= 48 { 4 } else if px <= 110 { 2 } else { 1 };
+        let fine = fineness(px);
         let m = unsafe { e.draw(s, face, px * fine) };
-        let m = Rc::new(if fine == 1 { m } else { shrink(m, fine as usize) });
+        let m = Rc::new(if fine == 1 { m } else { shrink(&m, fine as usize, &mut e.curve) });
         e.masks.push((s.to_string(), face, px, m.clone()));
         m
     })
 }
-/// Advance width, counting trailing spaces.
-pub fn width(s: &str, face: Face, px: i32) -> i32 { text(&format!("{s}."), face, px).w - text(".", face, px).w }
+/// Advance width, counting trailing spaces. Only measured, which is far quicker than drawing it.
+pub fn width(s: &str, face: Face, px: i32) -> i32 {
+    ENGINE.with(|e| {
+        let e = &mut *e.borrow_mut();
+        if let Some(m) = e.widths.iter().find(|m| m.2 == px && m.1 == face && m.0 == s) { return m.3; }
+        if e.widths.len() > 96 { e.widths.remove(0); }
+        let k = fineness(px);
+        let mut wide = |s: &str| (unsafe { e.measure(&s.encode_utf16().collect::<Vec<_>>(), face, px * k) }.1 + k - 1) / k;
+        let w = wide(&format!("{s}.")) - wide(".");
+        e.widths.push((s.to_string(), face, px, w));
+        w
+    })
+}
 
 /// Lays out bold digits from ready-made pieces, because a size changes on every move and drawing
 /// each one afresh would cost more than the rest of the text on screen. Returns the width.
@@ -85,24 +103,10 @@ pub fn fit(s: &str, face: Face, px: i32, max: i32) -> String {
     "…".into()
 }
 
-/// Small text is drawn several times larger, then averaged down, so it stays smooth.
-fn shrink(m: Mask, fine: usize) -> Mask {
-    let k = fine as i32;
-    let (w, h) = ((m.w + k - 1) / k, (m.h + k - 1) / k);
-    let mut sum = vec![0u32; (w * h) as usize];
-    for y in 0..m.h {
-        let out = &mut sum[(y / k * w) as usize..][..w as usize];
-        for (x, v) in m.a[(y * m.w) as usize..][..m.w as usize].iter().enumerate() { out[x / fine] += *v as u32; }
-    }
-    // A slight lift keeps thin strokes from looking washed out.
-    let a = sum.iter().map(|&v| { let v = v as f32 / (255 * k * k) as f32; (v.powf(0.82) * 255.0) as u8 }).collect();
-    Mask { w, h, a }
-}
-
+const FLAGS: u32 = 0x800 | 0x40; // DT_NOPREFIX | DT_EXPANDTABS
 impl Engine {
-    unsafe fn draw(&mut self, s: &str, face: Face, px: i32) -> Mask {
-        // DrawTextW reads the pointer even when told the length is zero.
-        if s.is_empty() { return Mask { w: 1, h: 1, a: vec![0] }; }
+    /// The font, and how much room this text takes in it.
+    unsafe fn measure(&mut self, t: &[u16], face: Face, px: i32) -> (H, i32, i32) {
         if self.dc == 0 { self.dc = CreateCompatibleDC(0); }
         let font = match self.fonts.iter().find(|f| f.0 == face && f.1 == px) { Some(f) => f.2, None => {
             let (n, wt) = match face { Face::Ui => ("Bahnschrift", 400), Face::Bold => ("Bahnschrift", 600), Face::Note => ("Segoe UI", 600) };
@@ -110,19 +114,21 @@ impl Engine {
             self.fonts.push((face, px, f));
             f
         } };
-        let t: Vec<u16> = s.encode_utf16().collect();
-        const FLAGS: u32 = 0x800 | 0x40; // DT_NOPREFIX | DT_EXPANDTABS
         let mut r = RECT::default();
         SelectObject(self.dc, font);
         DrawTextW(self.dc, t.as_ptr(), t.len() as i32, &mut r, FLAGS | 0x400);
-        let (tw, th) = ((r.r + px / 4).max(1), r.b.max(1));
+        (font, (r.r + px / 4).max(1), r.b.max(1))
+    }
+    unsafe fn draw(&mut self, s: &str, face: Face, px: i32) -> Mask {
+        // DrawTextW reads the pointer even when told the length is zero.
+        if s.is_empty() { return Mask { w: 1, h: 1, a: vec![0] }; }
+        let t: Vec<u16> = s.encode_utf16().collect();
+        let (font, tw, th) = self.measure(&t, face, px);
         if self.dib.as_ref().map_or(true, |d| d.w < tw || d.h < th) {
             let (ow, oh) = self.dib.as_ref().map_or((512, 64), |d| (d.w, d.h));
             self.dib = Dib::new(ow.max(tw), oh.max(th));
         }
         let Some(d) = self.dib.as_mut() else { return Mask::default() };
-        let dw = d.w;
-        for y in 0..th { d.px_mut()[(y * dw) as usize..][..tw as usize].fill(0); }
         let old = SelectObject(d.dc, font);
         SetTextColor(d.dc, 0xFFFFFF);
         SetBkMode(d.dc, 1);
@@ -130,8 +136,8 @@ impl Engine {
         DrawTextW(d.dc, t.as_ptr(), t.len() as i32, &mut r, FLAGS);
         GdiFlush();
         SelectObject(d.dc, old);
-        let mut a = Vec::with_capacity((tw * th) as usize);
-        for y in 0..th { a.extend(d.px()[(y * dw) as usize..][..tw as usize].iter().map(|p| (p >> 8) as u8)); }
+        let (dw, mut a) = (d.w as usize, vec![0; (tw * th) as usize]);
+        for (px, a) in d.px_mut().chunks_mut(dw).zip(a.chunks_mut(tw as usize)) { lift(&mut px[..tw as usize], a); }
         Mask { w: tw, h: th, a }
     }
 }

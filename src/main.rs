@@ -3,6 +3,7 @@
 #![cfg_attr(not(feature = "dev"), allow(dead_code))]
 extern crate alloc;
 mod gfx; mod helper; mod menu; mod options; mod output; mod overlay; mod pin; mod raster; mod settings; mod setup; mod sys; mod update; mod win;
+#[cfg(feature = "dev")] mod clips;
 #[cfg(feature = "dev")] mod dev;
 
 use options::{Ask, Options};

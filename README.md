@@ -1,5 +1,5 @@
 <h1 align="center">
-  <img src=".github/images/stix.png" width="880" alt="Stix, a screenshot tool for Windows. Press Print Screen, drag an area, copy it.">
+  <img src=".github/images/stix.png" width="880" alt="The Stix logo and name inside a screenshot selection. Press Print Screen, drag an area, copy it.">
 </h1>
 
 <p align="center">

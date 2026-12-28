@@ -83,11 +83,25 @@ fn scenes(dir: &Path) {
     }
 }
 /// The readme's pictures, drawn by Stix itself at twice their shown size.
+/// The app icon's shape without its colors: what differs between it on black and on white.
+fn logo(n: i32) -> crate::raster::Mask {
+    use crate::win::*;
+    let on = |back: u32| unsafe {
+        let mut d = Dib::new(n, n).unwrap();
+        d.px_mut().fill(back);
+        let icon = LoadImageW(inst(), 1, 1, n, n, 0);
+        DrawIconEx(d.dc, 0, 0, icon, n, n, 0, 0, 3);
+        DestroyIcon(icon);
+        GdiFlush();
+        d.px().iter().map(|p| (p & 255) as i32).collect::<Vec<_>>()
+    };
+    crate::raster::Mask { w: n, h: n, a: on(0).iter().zip(on(0xFF_FFFF)).map(|(b, w)| (255 - (w - b)).clamp(0, 255) as u8).collect() }
+}
 fn readme(dir: &Path) {
     use crate::raster::*;
     let save = |n: &str, i: &Image| output::save(&dir.join(n).to_string_lossy(), i).unwrap();
     let put = |c: &mut Canvas, t: &str, face: Face, px: i32, x: i32, mid: i32, col: u32| { let m = text(t, face, px); c.mask(&m, x, mid - m.h / 2, col, 1.0); };
-    // A capture in progress, with the title as the thing being captured.
+    // A capture in progress, with the logo and name as the thing being captured.
     let mut o = overlay(1760, 800, 2.0);
     desktop(&mut o, |c| {
         c.px.fill(0xFF00_0000 | PURPLE);
@@ -95,12 +109,13 @@ fn readme(dir: &Path) {
         let m = text("Stix", Face::Bold, 1200);
         let (w, h) = (m.w / 4, m.h / 4);
         let a = (0..h * w).map(|i| ((0..16).map(|k| m.a[((i / w * 4 + k / 4) * m.w + i % w * 4 + k % 4) as usize] as u32).sum::<u32>() / 16) as u8).collect();
-        c.mask(&Mask { w, h, a }, 214, 300 - h / 2, WHITE, 1.0);
-        put(c, "Press Print Screen, drag an area, copy it.", Face::Ui, 54, 226, 520, WHITE);
+        c.mask(&logo(220), 156, 201, WHITE, 1.0);
+        c.mask(&Mask { w, h, a }, 416, 300 - h / 2, WHITE, 1.0);
+        put(c, "Press Print Screen, drag an area, copy it.", Face::Ui, 54, 154, 520, WHITE);
     });
-    drag(&mut o, (150, 124), (1500, 616), 6);
-    tool(&mut o, Tool::Arrow, 2, 7); drag(&mut o, (966, 262), (780, 296), 6);
-    tool(&mut o, Tool::Text, 2, 7); drag(&mut o, (1010, 214), (1010, 214), 1); for ch in "open in 30 ms".chars() { o.char(ch as u32); }
+    drag(&mut o, (90, 124), (1550, 616), 6);
+    tool(&mut o, Tool::Arrow, 2, 7); drag(&mut o, (1168, 306), (964, 262), 6);
+    tool(&mut o, Tool::Text, 2, 7); drag(&mut o, (1080, 376), (1080, 376), 1); for ch in "open in 30 ms".chars() { o.char(ch as u32); }
     drag(&mut o, (1300, 560), (1300, 560), 1);
     tool(&mut o, Tool::Arrow, 2, 7); o.moved(20, 780); o.frame(1.0);
     save("hero.png", &picture(&o));

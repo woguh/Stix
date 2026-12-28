@@ -125,7 +125,7 @@ fn remove(all: bool) -> Result<(), String> {
     Ok(())
 }
 /// Starts a program that shares the files this one holds open. 0 if it would not start.
-unsafe fn launch(exe: &str, line: &str, dir: &str, flags: u32) -> H {
+pub unsafe fn launch(exe: &str, line: &str, dir: &str, flags: u32) -> H {
     let (start, mut p) = (STARTUPINFOW { size: 104, ..Default::default() }, PROCESS_INFORMATION::default());
     if CreateProcessW(w(exe).as_ptr(), w(line).as_mut_ptr(), null_mut(), null_mut(), 1, flags, null_mut(), w(dir).as_ptr(), &start, &mut p) == 0 { return 0; }
     CloseHandle(p.thread);

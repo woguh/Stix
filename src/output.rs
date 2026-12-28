@@ -1,5 +1,5 @@
 //! Where pictures go: clipboard, files, the printer.
-use crate::{gfx::Image, sys::*, win::*};
+use crate::{gfx::Image, helper, sys::*, win::*};
 use core::ptr::null;
 
 pub fn copy(hwnd: H, img: &Image) -> bool {
@@ -43,6 +43,11 @@ pub fn free_path(dir: &str, name: &str) -> String {
 }
 
 pub fn ask_path(owner: H, dir: &str, jpg: bool) -> Option<String> {
+    helper::ask("path", owner, &[if jpg { b"jpg\n" } else { b"png\n" }, dir.as_bytes()], true).map_or_else(|_| ask_path_here(owner, dir, jpg), as_text)
+}
+fn as_text(b: Option<Vec<u8>>) -> Option<String> { String::from_utf8(b?).ok() }
+#[inline(never)]
+pub fn ask_path_here(owner: H, dir: &str, jpg: bool) -> Option<String> {
     let mut file = [0u16; 1024];
     put_w(&mut file, &file_name(jpg));
     let filter: Vec<u16> = "PNG picture\0*.png\0JPEG picture\0*.jpg;*.jpeg\0\0".encode_utf16().collect();
@@ -55,7 +60,14 @@ pub fn ask_path(owner: H, dir: &str, jpg: bool) -> Option<String> {
     Some(from_w(&file))
 }
 
+/// If a helper starts but ends without a word, the picture is saved from here, so it can't get lost.
 pub fn save(path: &str, img: &Image) -> Result<(), String> {
+    let e = helper::ask("save", 0, &[&(path.len() as u32).to_le_bytes(), path.as_bytes(), &img.w.to_le_bytes(), &img.h.to_le_bytes(), bytes(img)], false);
+    match as_text(e.ok().flatten()) { Some(e) if e.is_empty() => Ok(()), Some(e) => Err(e), None => save_here(path, img) }
+}
+fn bytes(img: &Image) -> &[u8] { unsafe { core::slice::from_raw_parts(img.px.as_ptr() as *const u8, img.px.len() * 4) } }
+#[inline(never)]
+pub fn save_here(path: &str, img: &Image) -> Result<(), String> {
     let dir = parent(path);
     if !make_dirs(dir) { return Err(format!("Stix can't create {dir}. Pick another folder.")); }
     const fn codec(n: u32) -> GUID { GUID { a: n, b: 0x1A04, c: 0x11D3, d: [0x9A, 0x73, 0, 0, 0xF8, 0x1E, 0xF3, 0x2E] } }
@@ -78,6 +90,10 @@ pub fn save(path: &str, img: &Image) -> Result<(), String> {
 }
 
 pub fn print(img: &Image) -> Result<(), String> {
+    match helper::ask("print", 0, &[&img.w.to_le_bytes(), &img.h.to_le_bytes(), bytes(img)], true) { Err(_) => print_here(img), Ok(e) => as_text(e).filter(|e| !e.is_empty()).map_or(Ok(()), Err) }
+}
+#[inline(never)]
+pub fn print_here(img: &Image) -> Result<(), String> {
     unsafe {
         // Return a device context, hide "Selection" and "Pages".
         let mut p = PRINTDLGW { size: 120, flags: 0x100 | 0x4 | 0x8 | 0x40000, copies: 1, ..Default::default() };
@@ -104,7 +120,9 @@ pub fn print(img: &Image) -> Result<(), String> {
 }
 
 /// The modern folder picker.
-pub fn pick_folder(owner: H) -> Option<String> {
+pub fn pick_folder(owner: H) -> Option<String> { helper::ask("folder", owner, &[], true).map_or_else(|_| pick_folder_here(owner), as_text) }
+#[inline(never)]
+pub fn pick_folder_here(owner: H) -> Option<String> {
     const CLSID: GUID = GUID { a: 0xDC1C5A9C, b: 0xE88A, c: 0x4DDE, d: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7] };
     const IID: GUID = GUID { a: 0xD57C7288, b: 0xD4AD, c: 0x4768, d: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60] };
     unsafe {
@@ -128,7 +146,16 @@ pub fn pick_folder(owner: H) -> Option<String> {
     }
 }
 
-pub fn open_url(u: &str) { unsafe { ShellExecuteW(0, w("open").as_ptr(), w(u).as_ptr(), null(), null(), 1); } }
+pub fn open_url(u: &str) { if !helper::tell("open", &[u.as_bytes()]) { open_here(u); } }
+#[inline(never)]
+pub fn open_here(u: &str) {
+    let (verb, file) = (w("open"), w(u));
+    unsafe {
+        CoInitializeEx(core::ptr::null_mut(), 2);
+        // Finished before it returns, because a helper ends right after.
+        ShellExecuteExW(&mut SHELLEXECUTEINFOW { size: 112, mask: 0x100, verb: verb.as_ptr(), file: file.as_ptr(), show: 1, ..Default::default() });
+    }
+}
 
 #[cfg(test)]
 mod tests {

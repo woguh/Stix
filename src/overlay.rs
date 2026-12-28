@@ -430,21 +430,19 @@ impl Chrome {
         }
     }
 }
-/// A dashed box made of small sticks. The dashes are spaced so that every corner is a full bracket.
+/// The box around a note: a fine dark line with light dashes on it, so it shows on any picture. It
+/// sits on whole pixels, and the dashes count from the top left, so they hold still while you type.
 fn dashes(c: &mut Canvas, r: &Rect, s: f32) {
-    let (l, t, rr, b) = (r.l as f32, r.t as f32, r.r as f32, r.b as f32);
-    for (wd, col) in [(3.8, WHITE), (1.8, PURPLE)] {
-        for (x0, y0, x1, y1) in [(l, t, rr, t), (l, b, rr, b), (l, t, l, b), (rr, t, rr, b)] {
-            let len = (x1 - x0) + (y1 - y0);
-            let n = (len / (11.0 * s)).round().max(1.0);
-            let (ux, uy) = ((x1 - x0) / len, (y1 - y0) / len);
-            for i in 0..=n as i32 {
-                let at = i as f32 * len / n;
-                let (p, q) = ((at - 3.0 * s).max(0.0), (at + 3.0 * s).min(len));
-                c.stick(x0 + ux * p, y0 + uy * p, x0 + ux * q, y0 + uy * q, wd * s, col, 1.0);
-            }
-        }
-    }
+    let (wd, on) = (s.round().max(1.0) as i32, (4.0 * s).round() as i32);
+    let clip = c.clip;
+    let mut fill = |q: Rect, col: u32| { let q = q.and(&clip); if !q.empty() { c.rrect(q.l as f32, q.t as f32, q.w() as f32, q.h() as f32, 0.0, col, 1.0); } };
+    let flat = [Rect::new(r.l, r.t, r.r, r.t + wd), Rect::new(r.l, r.b - wd, r.r, r.b)];
+    let tall = [Rect::new(r.l, r.t, r.l + wd, r.b), Rect::new(r.r - wd, r.t, r.r, r.b)];
+    for q in flat.iter().chain(&tall) { fill(*q, PLUM); }
+    // Only the dashes that this repaint can show.
+    let first = |at: i32, from: i32| at + (from - at).max(0) / (2 * on) * 2 * on;
+    for q in &flat { if !q.and(&clip).empty() { for x in (first(q.l, clip.l)..q.r.min(clip.r)).step_by(2 * on as usize) { fill(Rect::new(x, q.t, (x + on).min(q.r), q.b), WHITE); } } }
+    for q in &tall { if !q.and(&clip).empty() { for y in (first(q.t, clip.t)..q.b.min(clip.b)).step_by(2 * on as usize) { fill(Rect::new(q.l, y, q.r, (y + on).min(q.b)), WHITE); } } }
 }
 impl Brush {
     fn paint(&self, c: &mut Canvas, s: f32) {

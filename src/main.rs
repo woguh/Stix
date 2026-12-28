@@ -2,7 +2,7 @@
 #![cfg_attr(not(any(test, feature = "dev")), no_std, no_main, windows_subsystem = "windows")]
 #![cfg_attr(not(feature = "dev"), allow(dead_code))]
 extern crate alloc;
-mod gfx; mod menu; mod options; mod output; mod overlay; mod pin; mod raster; mod settings; mod setup; mod sys; mod update; mod win;
+mod gfx; mod helper; mod menu; mod options; mod output; mod overlay; mod pin; mod raster; mod settings; mod setup; mod sys; mod update; mod win;
 #[cfg(feature = "dev")] mod dev;
 
 use options::{Ask, Options};
@@ -128,8 +128,10 @@ impl App {
     fn rest(&mut self) {
         if self.ov.open || self.opt.is_some() { return; }
         self.ov.free();
-        self.ov.warm();
         gfx::forget_text();
+        self.ov.warm();
+        gfx::forget_fonts();
+        tidy_heap();
     }
 }
 
@@ -355,7 +357,7 @@ pub fn start() {
     unsafe {
         SetProcessDpiAwarenessContext(-4);
         #[cfg(feature = "dev")] if dev::run() { return; }
-        if !cfg!(feature = "dev") { let line = setup::command_line(); if let Some(j) = setup::job(&own_path(), &line) { setup::run(j, &line); return; } }
+        if !cfg!(feature = "dev") { let line = setup::command_line(); if helper::serve(&line) { return; } if let Some(j) = setup::job(&own_path(), &line) { setup::run(j, &line); return; } }
         // A second launch asks the running Stix to capture.
         CreateMutexW(core::ptr::null_mut(), 0, w("Local\\StixScreenshotTool").as_ptr());
         if GetLastError() == 183 && !cfg!(feature = "dev") {

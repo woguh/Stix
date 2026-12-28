@@ -2,6 +2,11 @@
 
 What changed in each version of Stix, newest first.
 
+## 1.2.1 (2026-12-27)
+
+- The box around text is a fine, thin dashed line, so it no longer competes with the words.
+- Lighter in the tray: update checks, saving, printing and Windows' file windows no longer leave memory in use afterwards.
+
 ## 1.2 (2026-12-27)
 
 - Arrows have a sharp, solid head that ends exactly where you point.

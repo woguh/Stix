@@ -27,12 +27,17 @@ pub enum Face { Ui, Bold, Note }
 struct Engine { dc: H, fonts: Vec<(Face, i32, H)>, dib: Option<Dib>, masks: Vec<(String, Face, i32, Rc<Mask>)> }
 local!(ENGINE: Engine = Engine { dc: 0, fonts: Vec::new(), dib: None, masks: Vec::new() });
 
-/// Drops cached text while Stix sits idle, except small pieces the next capture is likely to show.
+/// Drops cached text while Stix sits idle, except the smallest pieces, such as the digits of a size.
 pub fn forget_text() { ENGINE.with(|e| {
     let e = &mut *e.borrow_mut();
-    e.masks.retain(|m| m.2 <= 24 && m.3.a.len() < 16 << 10);
+    e.masks.retain(|m| m.0.len() <= 8 && m.2 <= 24);
     let extra = e.masks.len().saturating_sub(24);
     e.masks.drain(..extra);
+    e.masks.shrink_to_fit();
+}) }
+/// Drops what is only needed to draw new text.
+pub fn forget_fonts() { ENGINE.with(|e| {
+    let e = &mut *e.borrow_mut();
     e.dib = None;
     unsafe { if e.dc != 0 { DeleteDC(e.dc); e.dc = 0; } for f in core::mem::take(&mut e.fonts) { DeleteObject(f.2); } }
 }) }

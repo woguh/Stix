@@ -32,7 +32,8 @@ macro_rules! zeroed { ($($t:ty),*) => { $(impl Default for $t { fn default() -> 
 #[repr(C)] pub struct SECURITY_ATTRIBUTES { pub size: u32, pub desc: PVOID, pub inherit: i32 }
 #[repr(C)] pub struct STARTUPINFOW { pub size: u32, pub names: [usize; 3], pub place: [u32; 8], pub show: [u16; 2], pub extra: usize, pub pipes: [H; 3] }
 #[repr(C)] pub struct PROCESS_INFORMATION { pub process: H, pub thread: H, pub pid: u32, pub tid: u32 }
-zeroed!(STARTUPINFOW, PROCESS_INFORMATION, MENUITEMINFOW, WNDCLASSEXW, PAINTSTRUCT, NOTIFYICONDATAW, ICONINFO, CURSORINFO, OPENFILENAMEW, PRINTDLGW, DOCINFOW, GdiplusStartupInput);
+#[repr(C)] pub struct SHELLEXECUTEINFOW { pub size: u32, pub mask: u32, pub hwnd: H, pub verb: *const u16, pub file: *const u16, pub words: *const u16, pub dir: *const u16, pub show: i32, pub inst: H, pub rest: [usize; 6] }
+zeroed!(SHELLEXECUTEINFOW, STARTUPINFOW, PROCESS_INFORMATION, MENUITEMINFOW, WNDCLASSEXW, PAINTSTRUCT, NOTIFYICONDATAW, ICONINFO, CURSORINFO, OPENFILENAMEW, PRINTDLGW, DOCINFOW, GdiplusStartupInput);
 
 #[link(name = "user32")]
 #[cfg_attr(not(feature = "dev"), allow(dead_code))]
@@ -46,6 +47,9 @@ extern "system" {
     pub fn GetWindowRect(h: H, r: *mut RECT) -> i32;
     pub fn GetClientRect(h: H, r: *mut RECT) -> i32;
     pub fn SetForegroundWindow(h: H) -> i32;
+    pub fn AllowSetForegroundWindow(pid: u32) -> i32;
+    pub fn EnableWindow(h: H, on: i32) -> i32;
+    pub fn MsgWaitForMultipleObjectsEx(n: u32, h: *const H, ms: u32, wake: u32, f: u32) -> u32;
     pub fn SetLayeredWindowAttributes(h: H, key: u32, a: u8, f: u32) -> i32;
     pub fn PeekMessageW(m: *mut MSG, h: H, a: u32, b: u32, f: u32) -> i32;
     pub fn WaitMessage() -> i32;
@@ -153,6 +157,7 @@ extern "system" {
     pub fn CreateFileW(n: *const u16, a: u32, s: u32, sa: PVOID, d: u32, f: u32, t: H) -> H;
     pub fn ReadFile(h: H, b: *mut u8, n: u32, got: *mut u32, o: PVOID) -> i32;
     pub fn WriteFile(h: H, b: *const u8, n: u32, put: *mut u32, o: PVOID) -> i32;
+    pub fn GetEnvironmentVariableW(n: *const u16, b: *mut u16, size: u32) -> u32;
     pub fn GetFileAttributesW(n: *const u16) -> u32;
     pub fn GetFileSizeEx(h: H, n: *mut i64) -> i32;
     pub fn MoveFileExW(a: *const u16, b: *const u16, f: u32) -> i32;
@@ -164,6 +169,11 @@ extern "system" {
     pub fn QueryFullProcessImageNameW(h: H, f: u32, b: *mut u16, n: *mut u32) -> i32;
     pub fn CreateProcessW(app: *const u16, line: *mut u16, pa: PVOID, ta: PVOID, inherit: i32, f: u32, env: PVOID, dir: *const u16, start: *const STARTUPINFOW, out: *mut PROCESS_INFORMATION) -> i32;
     pub fn WaitForSingleObject(h: H, ms: u32) -> u32;
+    pub fn TerminateProcess(h: H, code: u32) -> i32;
+    pub fn HeapSetInformation(heap: H, what: u32, p: *const u32, n: usize) -> i32;
+    pub fn CreateFileMappingW(f: H, sa: PVOID, prot: u32, hi: u32, lo: u32, name: *const u16) -> H;
+    pub fn MapViewOfFile(m: H, access: u32, hi: u32, lo: u32, n: usize) -> PVOID;
+    pub fn UnmapViewOfFile(p: PVOID) -> i32;
     pub fn Sleep(ms: u32);
     pub fn IsProcessorFeaturePresent(f: u32) -> i32;
     pub fn GetLocalTime(t: *mut [u16; 8]);
@@ -172,6 +182,7 @@ extern "system" {
 #[link(name = "shell32")]
 extern "system" {
     pub fn Shell_NotifyIconW(m: u32, d: *const NOTIFYICONDATAW) -> i32;
+    pub fn ShellExecuteExW(p: *mut SHELLEXECUTEINFOW) -> i32;
     pub fn ShellExecuteW(h: H, op: *const u16, f: *const u16, p: *const u16, d: *const u16, s: i32) -> isize;
     pub fn SHCreateDirectoryExW(h: H, p: *const u16, a: *const c_void) -> i32;
     pub fn SHGetFolderPathW(h: H, id: i32, t: H, f: u32, out: *mut u16) -> i32;

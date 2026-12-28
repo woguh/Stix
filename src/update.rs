@@ -20,13 +20,18 @@ pub enum News { Idle, Checking, Latest, NoRelease, Offline, New(Release), Instal
 impl News {
     pub fn release(&self) -> Option<&Release> { match self { News::New(r) | News::Installing(r) | News::Stuck(r, _) => Some(r), _ => None } }
     pub fn busy(&self) -> bool { matches!(self, News::Checking | News::Installing(_)) }
+    /// The outcome of a check as text, for the way back from a helper.
+    pub fn pack(&self) -> String { match self { News::New(r) => format!("{}\n{}", r.version, r.tag), News::Latest => "latest".into(), News::NoRelease => "none".into(), _ => "offline".into() } }
+    pub fn unpack(t: &str) -> News { match t { "latest" => News::Latest, "none" => News::NoRelease, _ => t.split_once('\n').map_or(News::Offline, |(v, t)| News::New(Release { version: v.into(), tag: t.into() })) } }
 }
 
 /// Whether a week has passed, or the clock was set back since the last check.
 pub fn due(last: i64, now: i64) -> bool { now < last || now - last >= WEEK }
 
 /// Runs away from the interface thread, because the network can take seconds.
-pub fn check() -> News {
+pub fn check() -> News { crate::helper::ask("check", 0, &[], false).map_or_else(|_| check_here(), |b| b.map_or(News::Offline, |b| News::unpack(&String::from_utf8_lossy(&b)))) }
+#[inline(never)]
+pub fn check_here() -> News {
     match ask("HEAD", &format!("{}/releases/latest", path()), false) {
         None => News::Offline,
         // GitHub forwards "latest" to the newest release's own page, so its address is the answer.
@@ -108,6 +113,11 @@ impl Release { pub fn made_up(v: &str) -> Release { Release { version: v.into(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_outcome_of_a_check_survives_the_way_back() {
+        for n in [News::Latest, News::NoRelease, News::Offline, News::New(Release::made_up("1.4.2"))] { assert_eq!(News::unpack(&n.pack()), n); }
+        assert_eq!(News::unpack(""), News::Offline);
+    }
     #[test]
     fn only_a_higher_version_counts_as_new() {
         let to = |t: &str| format!("https://github.com/a/b/releases/tag/{t}");

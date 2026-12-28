@@ -97,9 +97,18 @@ pub fn own_path() -> String {
     from_w(&b)
 }
 pub fn exists(path: &str) -> bool { unsafe { GetFileAttributesW(w(path).as_ptr()) != u32::MAX } }
-pub fn make_dirs(path: &str) -> bool { matches!(unsafe { SHCreateDirectoryExW(0, w(path).as_ptr(), core::ptr::null()) }, 0 | 80 | 183) }
+/// Windows' own function for this brings a large library along, so it is only asked if there is something to do.
+pub fn make_dirs(path: &str) -> bool { let a = unsafe { GetFileAttributesW(w(path).as_ptr()) }; (a != u32::MAX && a & 16 != 0) || matches!(unsafe { SHCreateDirectoryExW(0, w(path).as_ptr(), core::ptr::null()) }, 0 | 80 | 183) }
 pub fn parent(path: &str) -> &str { path.rfind('\\').map_or(path, |i| &path[..i]) }
 
+/// The folder for apps' settings.
+pub fn settings_folder() -> Option<String> {
+    let mut b = [0u16; 512];
+    let n = unsafe { GetEnvironmentVariableW(w("APPDATA").as_ptr(), b.as_mut_ptr(), 512) };
+    if (4..512).contains(&n) { Some(from_w(&b)) } else { known_folder(26) }
+}
+/// Gives memory that Windows keeps ready for this app back to it.
+pub fn tidy_heap() { unsafe { HeapSetInformation(0, 3, [1u32, 0].as_ptr(), 8); } }
 /// A standard Windows folder, such as Pictures.
 pub fn known_folder(id: i32) -> Option<String> {
     let mut p = [0u16; 260];

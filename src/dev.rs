@@ -164,6 +164,11 @@ fn bench_big() {
     tool(&mut o, Tool::Arrow, 0, THICKEST); o.down(200, 200);
     show("frame: thickest arrow", (0..300).map(|i| { let t = Instant::now(); o.moved(900 + i * 4, 500 + i * 2); o.frame(0.006); ms(t) }).collect());
     o.up(2100, 1100); o.key(0x5A, true, false);
+    tool(&mut o, Tool::Text, 0, 6); drag(&mut o, (300, 900), (300, 900), 1);
+    show("frame: typing a note", (0..60).map(|i| { let t = Instant::now(); o.char(97 + i % 26); o.frame(0.006); ms(t) }).collect());
+    drag(&mut o, (1500, 1200), (1500, 1200), 1); o.down(320, 910);
+    show("frame: dragging a note", (0..300).map(|i| { let t = Instant::now(); o.moved(330 + i, 905 - i); o.frame(0.006); ms(t) }).collect());
+    o.up(629, 606);
     tool(&mut o, Tool::Text, 0, THICKEST); drag(&mut o, (300, 500), (300, 500), 1);
     show("frame: typing the largest text", "Large words".chars().map(|c| { let t = Instant::now(); o.char(c as u32); o.frame(0.006); ms(t) }).collect());
     o.down(400, 500);
@@ -233,7 +238,7 @@ fn opening() {
         let h = CreateWindowExW(0x8 | 0x80 | 0x80000 | 0x0800_0000, n.as_ptr(), n.as_ptr(), 0x8000_0000, 0, 0, 1, 1, 0, 0, inst(), core::ptr::null_mut());
         let mut o = Overlay::new(h);
         let mut v: Vec<[f64; 3]> = (0..24).map(|_| {
-            o.free(); o.warm(); crate::gfx::forget_text();
+            o.free(); crate::gfx::forget_text(); o.warm(); crate::gfx::forget_fonts(); crate::sys::tidy_heap();
             std::thread::sleep(std::time::Duration::from_millis(250));
             time_opening(&mut o)
         }).collect();

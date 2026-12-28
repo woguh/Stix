@@ -9,19 +9,23 @@ pub struct Settings { pub mods: u32, pub vk: u32, pub folder: String, pub ask: b
     /// Look for updates weekly, and when that last worked (seconds since 1970).
     pub updates: bool, pub checked: i64 }
 impl Default for Settings {
-    fn default() -> Self { Settings { mods: 0, vk: 0x2C, folder: pictures(), ask: true, jpg: false, pointer: false, dim: 55, color: 0, thick: 4, updates: true, checked: 0 } }
+    fn default() -> Self { Settings { folder: pictures(), ..Settings::plain() } }
+}
+impl Settings {
+    /// The defaults, but without a folder, because finding that brings a large library along.
+    fn plain() -> Self { Settings { mods: 0, vk: 0x2C, folder: String::new(), ask: true, jpg: false, pointer: false, dim: 55, color: 0, thick: 4, updates: true, checked: 0 } }
 }
 
 fn pictures() -> String {
     known_folder(39).map_or("C:\\Stix".into(), |p| p + "\\Stix")
 }
-pub fn folder() -> Option<String> { known_folder(26).map(|p| format!("{p}\\{NAME}")) }
+pub fn folder() -> Option<String> { settings_folder().map(|p| format!("{p}\\{NAME}")) }
 fn file() -> Option<String> { folder().map(|p| p + "\\settings.ini") }
 
 impl Settings {
     pub fn load() -> Self { file().and_then(|p| read_text(&p)).map_or_else(Self::default, |t| Self::parse(&t)) }
     pub fn parse(t: &str) -> Self {
-        let mut s = Self::default();
+        let mut s = Self::plain();
         for (k, v) in t.lines().filter_map(|l| l.split_once('=')) {
             let v = v.trim();
             let n = v.parse::<i64>().ok();
@@ -40,6 +44,7 @@ impl Settings {
                 _ => {}
             }
         }
+        if s.folder.is_empty() { s.folder = pictures(); }
         s
     }
     pub fn text(&self) -> String {

@@ -5,7 +5,7 @@ use std::{path::Path, time::Instant};
 
 pub fn run() -> bool {
     let a: Vec<String> = std::env::args().collect();
-    match a.get(1).map(String::as_str) { Some("--scenes") => scenes(Path::new(&a[2])), Some("--bench") => bench(), Some("--fetch") => fetch(), Some("--readme") => readme(Path::new(&a[2])), Some("--clip") => clip(), Some("--big") => bench_big(), _ => return false }
+    match a.get(1).map(String::as_str) { Some("--scenes") => scenes(Path::new(&a[2])), Some("--bench") => bench(), Some("--heavy") => heavy(), Some("--open") => opening(), Some("--hash") => hashes(), Some("--fetch") => fetch(), Some("--readme") => readme(Path::new(&a[2])), Some("--clip") => clip(), Some("--big") => bench_big(), _ => return false }
     true
 }
 fn scenes(dir: &Path) {
@@ -200,4 +200,66 @@ fn fetch() {
     println!("{r:?}: {:?} bytes in {:.0} ms", f.as_ref().map(|f| f.len()), t.elapsed().as_secs_f64() * 1e3);
     if let (Some(f), Some(to)) = (f, std::env::args().nth(2)) { std::fs::write(to, f).unwrap(); }
     println!("a release that isn't there: {:?}", crate::update::fetch(&crate::update::Release::made_up("99.9")).map(|f| f.len()));
+}
+/// The heaviest things anyone could reasonably do.
+fn heavy() {
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let show = |n: &str, mut v: Vec<f64>| { v.sort_by(f64::total_cmp); println!("{n:<34} median {:6.2} ms   p99 {:6.2} ms   worst {:6.2} ms", v[v.len() / 2], v[v.len() * 99 / 100], v[v.len() - 1]); };
+    let swirl = |i: i32| { let a = i as f32 * 0.03; (1300 + (a.cos() * (100.0 + a * 40.0)) as i32, 700 + (a.sin() * (100.0 + a * 30.0)) as i32) };
+    let start = || { let mut o = overlay(5120, 1440, 1.0); drag(&mut o, (100, 60), (2500, 1400), 4); o };
+    for (n, t, z) in [("frame: pen, size 30", Tool::Pen, 30), ("frame: thickest pen", Tool::Pen, THICKEST), ("frame: marker, size 10", Tool::Marker, 10), ("frame: thickest marker", Tool::Marker, THICKEST)] {
+        let mut o = start(); tool(&mut o, t, 0, z); o.down(1400, 700);
+        show(n, (0..300).map(|i| { let p = swirl(i); let t = Instant::now(); o.moved(p.0, p.1); o.frame(0.006); ms(t) }).collect());
+    }
+    let mut o = start();
+    for i in 0..40 { tool(&mut o, [Tool::Pen, Tool::Arrow, Tool::Box, Tool::Marker][i as usize % 4], (i % 7) as u8, 3 + i % 9); drag(&mut o, (200 + i * 40, 150 + i * 11), (900 + i * 30, 1200 - i * 13), 40); }
+    no_tool(&mut o);
+    show("frame: moving over 40 marks", { o.down(1290, 1390); o.up(1290, 1390); o.down(2400, 90); (0..200).map(|i| { let t = Instant::now(); o.moved(2400 + i % 60, 90 - i % 40); o.frame(0.006); ms(t) }).collect() });
+    o.up(2400, 90); o.frame(1.0);
+    show("copying out 40 marks", (0..10).map(|_| { let t = Instant::now(); std::hint::black_box(o.crop()); ms(t) }).collect());
+    let mut o = start(); tool(&mut o, Tool::Box, 0, 20); drag(&mut o, (300, 200), (2300, 1200), 3);
+    show("frame: scrolling a big rectangle", (0..100).map(|i| { let t = Instant::now(); o.wheel(if i / 20 % 2 == 0 { 120 } else { -120 }); o.frame(0.006); ms(t) }).collect());
+    let mut o = start(); o.frame(1.0);
+    show("frame: pointer over the toolbar", (0..300).map(|i| { let b = [Btn::Copy, Btn::Save, Btn::Undo, Btn::Tool(Tool::Pen)][i % 4]; let t = Instant::now(); hover(&mut o, b); ms(t) }).collect());
+}
+/// Opening after a rest, step by step, in a window placed far off every screen.
+fn opening() {
+    unsafe {
+        use crate::win::*;
+        SetProcessDpiAwarenessContext(-4);
+        unsafe extern "system" fn quiet(h: H, m: u32, a: usize, b: isize) -> isize { DefWindowProcW(h, m, a, b) }
+        let n = w("StixTiming");
+        RegisterClassExW(&WNDCLASSEXW { size: 80, style: 0x20, proc_: Some(quiet), inst: inst(), name: n.as_ptr(), ..Default::default() });
+        let h = CreateWindowExW(0x8 | 0x80 | 0x80000 | 0x0800_0000, n.as_ptr(), n.as_ptr(), 0x8000_0000, 0, 0, 1, 1, 0, 0, inst(), core::ptr::null_mut());
+        let mut o = Overlay::new(h);
+        let mut v: Vec<[f64; 3]> = (0..24).map(|_| {
+            o.free(); o.warm(); crate::gfx::forget_text();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            time_opening(&mut o)
+        }).collect();
+        for (i, n) in ["copy the screen", "draw and show", "ready after a rest"].iter().enumerate() { v.sort_by(|a, b| a[i].total_cmp(&b[i])); println!("{n:<34} median {:6.2} ms   best {:6.2} ms   worst {:6.2} ms", v[12][i], v[0][i], v[23][i]); }
+    }
+}
+/// A fingerprint of every frame of a long made-up session, to prove that a change altered no pixel.
+fn hashes() {
+    let mut all = 0xcbf2_9ce4_8422_2325u64;
+    let mut add = |n: &str, i: &Image| { for p in &i.px { all = (all ^ *p as u64).wrapping_mul(0x100_0000_01b3); } println!("{n:<26} {all:016x}"); };
+    for s in [1.0, 1.25, 1.5, 2.0] {
+        let mut o = overlay(1500, 1000, s);
+        o.frame(1.0); add("hint", &picture(&o));
+        drag(&mut o, (150, 120), (1300, 860), 9); add("selected", &picture(&o));
+        for (i, t) in [Tool::Pen, Tool::Line, Tool::Box, Tool::Marker, Tool::Pen, Tool::Marker, Tool::Box, Tool::Line].into_iter().enumerate() {
+            let i = i as i32;
+            tool(&mut o, t, 1 + (i % 6) as u8, [1, 3, 7, 4, 60, 40, 33, 90][i as usize]);
+            o.down(300 + i * 40, 200 + i * 20);
+            for k in 0..60 { let a = k as f32 * 0.21 + i as f32; o.moved(700 + (a.cos() * (60.0 + k as f32 * 5.0)) as i32, 480 + (a.sin() * (40.0 + k as f32 * 4.0)) as i32); o.frame(0.004); if k % 15 == 0 { add("drawing", &picture(&o)); } }
+            o.up(500 + i * 50, 700 - i * 30); o.frame(1.0); add("drawn", &picture(&o));
+        }
+        tool(&mut o, Tool::Text, 2, 9); drag(&mut o, (500, 400), (500, 400), 1);
+        for c in "Look at\rthis one".chars() { o.char(c as u32); o.frame(0.01); } add("typed", &picture(&o));
+        for b in [Btn::Save, Btn::Color, Btn::Undo, Btn::Copy] { hover(&mut o, b); add("hover", &picture(&o)); if b == Btn::Color { click(&mut o, b); add("palette", &picture(&o)); } }
+        o.moved(600, 500); for _ in 0..8 { o.wheel(120); o.frame(0.01); } add("scrolled", &picture(&o));
+        add("full repaint", &full_repaint(&mut o));
+        no_tool(&mut o); add("copied out", &o.crop());
+    }
 }

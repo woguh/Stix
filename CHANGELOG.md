@@ -2,6 +2,13 @@
 
 What changed in each version of Stix, newest first.
 
+## 1.2 (2026-12-27)
+
+- Arrows have a sharp, solid head that ends exactly where you point.
+- Red is now a true, bright red (#FF0000).
+- Faster drawing, most of all with thick markers, pens and arrows.
+- The capture screen opens a little sooner, and copying a picture with many marks takes about half as long.
+
 ## 1.1 (2026-12-27)
 
 - Install new versions from Options with one click. Stix downloads the update, restarts and keeps your settings.

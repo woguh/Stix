@@ -5,7 +5,7 @@
 use core::sync::atomic::{AtomicBool, Ordering};
 use crate::{gfx::*, raster::*, settings::Settings, sys::*, win::*};
 
-pub const COLORS: [u32; 7] = [0xF0323C, 0xFF8A00, 0xFFD000, 0x1DB954, 0x2F7BFF, PURPLE, 0xFFFFFF];
+pub const COLORS: [u32; 7] = [0xFF0000, 0xFF8A00, 0xFFD000, 0x1DB954, 0x2F7BFF, PURPLE, 0xFFFFFF];
 pub const THICKEST: i32 = 100;
 const TILE: i32 = 32;
 /// Rows composed at a time. One strip fits in the processor's cache and replaces a full-screen buffer.
@@ -104,17 +104,18 @@ impl Item {
         self.segs = match self.kind {
             Tool::Box => vec![[a.0, a.1, p.0, a.1], [p.0, a.1, p.0, p.1], [p.0, p.1, a.0, p.1], [a.0, p.1, a.0, a.1]],
             Tool::Arrow => {
-                let len = dx.hypot(dy);
-                let head = (self.wd * 3.0 + 9.0).min(len * 0.6);
-                let ang = dy.atan2(dx);
-                let wing = |o: f32| [p.0, p.1, p.0 - head * (ang + o).cos(), p.1 - head * (ang + o).sin()];
-                vec![[a.0, a.1, p.0, p.1], wing(0.55), wing(-0.55)]
+                let (head, ang) = (self.head(), dy.atan2(dx));
+                let side = |o: f32| [p.0, p.1, p.0 - head * (ang + o).cos(), p.1 - head * (ang + o).sin()];
+                vec![[a.0, a.1, p.0, p.1], side(SPREAD), side(-SPREAD)]
             }
             _ => vec![[a.0, a.1, p.0, p.1]],
         };
     }
+    /// How long the sides of an arrow's head are.
+    fn head(&self) -> f32 { let (a, p) = (self.pts[0], self.pts[1]); (self.wd * 3.6 + 12.0).min((p.0 - a.0).hypot(p.1 - a.1) * 0.6) }
     fn paint(&self, c: &mut Canvas, scratch: &mut Vec<u8>) {
-        if self.kind == Tool::Text {
+        if self.kind == Tool::Arrow { if self.pts.len() > 1 { c.arrow(self.pts[0], self.pts[1], self.wd, self.head(), self.color); } }
+        else if self.kind == Tool::Text {
             c.mask(&text(&self.text, Face::Note, self.fpx), self.pts[0].0 as i32, self.pts[0].1 as i32, self.color, 1.0);
         } else if self.kind == Tool::Marker { c.strokes(&self.segs, self.wd * 4.0, self.color, 0.42, scratch) }
         else { c.strokes(&self.segs, self.wd, self.color, 1.0, scratch) }
@@ -158,11 +159,19 @@ impl Tiles {
         for (r, o) in [(a, b), (b, a)] {
             if r.empty() { continue; }
             let (x0, y0, x1, y1) = self.span(&r);
-            for y in y0..y1 { for x in x0..x1 {
-                let t = Rect::wh(x * TILE, y * TILE, TILE, TILE).and(&Rect::new(0, 0, self.w, self.h));
-                let (p, q) = (r.and(&t), o.and(&t));
-                if p != q && !(p.empty() && q.empty()) { self.on[(y * self.cols + x) as usize] = true; }
-            } }
+            // Tiles deep inside both stay as they are, and in a large selection that is most of them.
+            let both = r.and(&o);
+            let core = Rect::new((both.l + TILE - 1) / TILE, (both.t + TILE - 1) / TILE, both.r / TILE, both.b / TILE);
+            for y in y0..y1 {
+                let mut x = x0;
+                while x < x1 {
+                    if core.has(x, y) { x = core.r; continue; }
+                    let t = Rect::wh(x * TILE, y * TILE, TILE, TILE).and(&Rect::new(0, 0, self.w, self.h));
+                    let (p, q) = (r.and(&t), o.and(&t));
+                    if p != q && !(p.empty() && q.empty()) { self.on[(y * self.cols + x) as usize] = true; }
+                    x += 1;
+                }
+            }
         }
     }
     /// Clears the grid and returns what was marked as a few merged rectangles.
@@ -323,22 +332,26 @@ impl Chrome {
         edge((a.r, b.r), (a.t, a.b), (b.t, b.b), gone, false);
     }
     fn paint(&self, c: &mut Canvas, scratch: &mut Vec<u8>) {
-        let s = self.s;
-        if !self.sel.empty() { frame(c, self.sel, s); }
-        for r in &self.boxes { dashes(c, r, s); }
-        if let Some(b) = &self.brush { b.paint(c, s); }
-        if let Some((r, t)) = &self.label {
+        let (s, clip) = (self.s, c.clip);
+        // Most repaints are small, so whatever lies elsewhere is not even prepared.
+        let near = |r: &Rect, n: i32| !r.grow(n).and(&clip).empty();
+        let along = |r: &Rect, n: i32| near(r, n) && !r.grow(-n).covers(&clip);
+        let pad = (22.0 * s) as i32 + 2;
+        if !self.sel.empty() && along(&self.sel, (6.0 * s) as i32 + 3) { frame(c, self.sel, s); }
+        for r in self.boxes.iter().filter(|r| along(r, (3.0 * s) as i32 + 3)) { dashes(c, r, s); }
+        if let Some(b) = self.brush.as_ref().filter(|b| near(&b.r, 0)) { b.paint(c, s); }
+        if let Some((r, t)) = self.label.as_ref().filter(|l| near(&l.0, 2)) {
             pill(c, r, s);
             let y = r.t + (r.h() - text("0", Face::Bold, (13.0 * s) as i32).h) / 2;
             each_digit(t, (13.0 * s) as i32, |m, x| c.mask(m, r.l + (8.0 * s) as i32 + x, y, WHITE, 1.0));
         }
         if let Some((r, col)) = &self.caret { c.rrect(r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, r.w() as f32 / 2.0, *col, 1.0); }
-        if let Some(r) = &self.hint {
+        if let Some(r) = self.hint.as_ref().filter(|r| near(r, 2)) {
             pill(c, r, s);
             let m = text(HINT, Face::Ui, (14.0 * s) as i32);
             c.mask(&m, r.l + (14.0 * s) as i32, r.t + (r.h() - m.h) / 2, WHITE, 1.0);
         }
-        if let Some(b) = self.bars_now() {
+        if let Some(b) = self.bars_now().filter(|b| near(&b.v, pad) || near(&b.h, pad)) {
             c.alpha = ease(self.t);
             panel(c, b.v, s);
             panel(c, b.h, s);
@@ -347,11 +360,11 @@ impl Chrome {
             for (btn, r) in buttons(&b, s) { self.button(c, btn, r, scratch); }
             c.alpha = 1.0;
         }
-        if let Some(p) = &self.pal {
+        if let Some(p) = self.pal.as_ref().filter(|p| near(p, pad)) {
             panel(c, *p, s);
             for (btn, r) in palette(p, s) { self.button(c, btn, r, scratch); }
         }
-        if let Some((r, b)) = &self.tip {
+        if let Some((r, b)) = self.tip.as_ref().filter(|t| near(&t.0, 2)) {
             pill(c, r, s);
             let (name, key) = tip(*b).unwrap();
             let f = (13.0 * s) as i32;
@@ -360,7 +373,7 @@ impl Chrome {
             c.mask(&m, r.l + (9.0 * s) as i32, y, WHITE, 1.0);
             if !key.is_empty() { c.mask(&text(key, Face::Ui, f), r.l + (19.0 * s) as i32 + width(name, Face::Ui, f), y, MUTED, 1.0); }
         }
-        if let Some(g) = &self.gauge {
+        if let Some(g) = self.gauge.as_ref().filter(|g| near(&g.r, 2)) {
             pill(c, &g.r, s);
             let mid = (g.r.t + g.r.b) as f32 / 2.0;
             let mut x = g.r.l + (10.0 * s) as i32;
@@ -490,8 +503,10 @@ impl Mode { fn shows_bars(self) -> bool { matches!(self, Mode::Idle | Mode::Draw
 
 /// Posted when the other screens have been copied too.
 pub const COPIED: u32 = 0x8006;
-/// True while another thread is still copying them.
+/// True while another thread is at work on the picture.
 static COPYING: AtomicBool = AtomicBool::new(false);
+/// Tells `prepare` that the copy is done, so there is nothing left to get ready.
+static ENOUGH: AtomicBool = AtomicBool::new(false);
 
 /// One window per screen. The first is under the pointer and holds the keyboard focus. Copying the
 /// screen is most of the wait, so that one is shown before the others are even copied.
@@ -529,6 +544,7 @@ impl Overlay {
         unsafe {
             let (x, y, w, h) = (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79));
             settle();
+            let fresh = self.shot.is_none();
             if !self.alloc(x, y, w, h) { return false; }
             let at = cursor_pos();
             let mut all = monitors();
@@ -536,7 +552,10 @@ impl Overlay {
             if let Some(i) = all.iter().position(|m| Rect::new(m.l, m.t, m.r, m.b).has(at.x, at.y)) { all.swap(0, i); }
             self.views = all.iter().enumerate().map(|(i, m)| View { hwnd: 0, dc: 0, r: Rect::new(m.l - x, m.t - y, m.r - x, m.b - y), s: monitor_at(m.l, m.t).2, ready: i == 0 }).collect();
             let shot = self.shot.as_ref().unwrap();
+            if fresh { prepare(shot, self.views[0].r); }
             let ok = copy_screen(shot.dc, self.views[0].r, x, y);
+            ENOUGH.store(true, Ordering::Release);
+            settle();
             if pointer {
                 let mut ci = CURSORINFO { size: 24, ..Default::default() };
                 if GetCursorInfo(&mut ci) != 0 && ci.flags == 1 {
@@ -730,7 +749,13 @@ impl Overlay {
         if i.kind == Tool::Text {
             let m = text(&i.text, Face::Note, i.fpx);
             self.tiles.rect(&Rect::wh(i.pts[0].0 as i32, i.pts[0].1 as i32, m.w, m.h));
-        } else { for s in &i.segs { self.tiles.seg(s, i.rad()); } }
+        } else {
+            for s in &i.segs { self.tiles.seg(s, i.rad()); }
+            // An arrow's head is solid between its two sides.
+            if let (Tool::Arrow, [_, p, q]) = (i.kind, &i.segs[..]) {
+                self.tiles.rect(&Rect::new(p[0].min(p[2]).min(q[2]) as i32 - 3, p[1].min(p[3]).min(q[3]) as i32 - 3, p[0].max(p[2]).max(q[2]) as i32 + 4, p[1].max(p[3]).max(q[3]) as i32 + 4));
+            }
+        }
     }
     fn mark_cur(&mut self) { if let Some(i) = self.cur.take() { self.mark(&i); self.cur = Some(i); } }
 
@@ -806,10 +831,14 @@ impl Overlay {
         let r = self.sel;
         let Some(shot) = &self.shot else { return Image::default() };
         let mut px = Vec::with_capacity((r.w() * r.h()) as usize);
-        for y in r.t..r.b { px.extend_from_slice(&shot.px()[(y * self.w + r.l) as usize..(y * self.w + r.r) as usize]); }
+        for y in r.t..r.b { px.extend(shot.px()[(y * self.w + r.l) as usize..(y * self.w + r.r) as usize].iter().map(|p| p | 0xFF000000)); }
+        let marks: Vec<Item> = self.items.iter().map(|i| i.shifted(-r.l as f32, -r.t as f32)).collect();
         let mut c = Canvas::new(&mut px, r.w(), r.h());
-        for i in &self.items { i.shifted(-r.l as f32, -r.t as f32).paint(&mut c, &mut self.scratch); }
-        for p in &mut px { *p |= 0xFF000000; }
+        // A strip at a time, like the screen, so that marks need little memory.
+        for y in (0..r.h()).step_by(STRIP as usize) {
+            c.clip = Rect::new(0, y, r.w(), (y + STRIP).min(r.h()));
+            for i in &marks { i.paint(&mut c, &mut self.scratch); }
+        }
         Image { w: r.w(), h: r.h(), px }
     }
     /// Where the selection sits on the desktop.
@@ -1173,9 +1202,24 @@ impl Overlay {
     fn whole_screen(&mut self) { if self.items.is_empty() { self.sel = self.mon(self.mouse.0, self.mouse.1).0; } }
 }
 
-#[inline(always)]
 /// Waits for the other thread to finish with the picture. Nearly always done long before.
-fn settle() { while COPYING.load(Ordering::Acquire) { unsafe { Sleep(1); } } }
+fn settle() { while COPYING.load(Ordering::Acquire) { unsafe { Sleep(0); } } }
+/// Windows only hands out memory when it is first touched, which slows down the first copy. Most of
+/// that copy is waiting for the graphics card, so another thread touches the memory meanwhile. It
+/// only reads, and `settle` waits for it.
+fn prepare(shot: &Dib, r: Rect) {
+    let (at, wide) = (shot.px().as_ptr() as usize, shot.w as usize);
+    ENOUGH.store(false, Ordering::Release);
+    COPYING.store(true, Ordering::Release);
+    let touch = move || {
+        for y in r.t as usize..r.b as usize {
+            if ENOUGH.load(Ordering::Acquire) { break; }
+            for x in (r.l as usize..r.r as usize).step_by(1024).chain([r.r as usize - 1]) { unsafe { core::ptr::read_volatile((at as *const u32).add(y * wide + x)); } }
+        }
+        COPYING.store(false, Ordering::Release);
+    };
+    if !spawn(Box::new(touch)) { COPYING.store(false, Ordering::Release); }
+}
 /// Copies one screen into its place in the picture.
 fn copy_screen(dc: H, r: Rect, ox: i32, oy: i32) -> bool {
     unsafe {
@@ -1239,6 +1283,19 @@ pub mod probe {
     pub fn picture(o: &Overlay) -> Image { Image { w: o.w, h: o.h, px: o.view.clone() } }
     /// Repaints everything from scratch, to compare with the incremental result.
     pub fn full_repaint(o: &mut Overlay) -> Image { o.compose(Rect::new(0, 0, o.w, o.h)); picture(o) }
+    pub fn no_tool(o: &mut Overlay) { o.tool = None; }
+    /// Opens far away from every screen. How long copying, drawing and both took.
+    pub fn time_opening(o: &mut Overlay) -> [f64; 3] {
+        let t = now();
+        o.grab(false);
+        let g = now();
+        o.ox += 30_000;
+        o.show(&Settings::default());
+        let e = now();
+        settle();
+        o.hide();
+        [(g - t) * 1e3, (e - g) * 1e3, (e - t) * 1e3]
+    }
     pub fn sel(o: &Overlay) -> Rect { o.sel }
     pub fn marks(o: &Overlay) -> usize { o.items.len() }
     pub fn thickness(o: &Overlay) -> Vec<i32> { o.items.iter().map(|i| i.thick).collect() }

@@ -1,0 +1,152 @@
+//! Where pictures go: clipboard, files, the printer.
+use crate::{gfx::Image, sys::*, win::*};
+use core::ptr::null;
+
+pub fn copy(hwnd: H, img: &Image) -> bool {
+    unsafe {
+        let n = img.px.len() * 4;
+        let g = GlobalAlloc(2, 40 + n);
+        if g == 0 { return false; }
+        let p = GlobalLock(g) as *mut u8;
+        *(p as *mut BITMAPINFOHEADER) = BITMAPINFOHEADER { image_size: n as u32, ..bmi(img.w, img.h) };
+        // Clipboard bitmaps are stored bottom row first.
+        let row = img.w as usize;
+        for (i, r) in img.px.chunks(row).rev().enumerate() { core::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, p.add(40 + i * row * 4), row * 4); }
+        GlobalUnlock(g);
+        // Another program can hold the clipboard for a moment.
+        for _ in 0..20 {
+            if OpenClipboard(hwnd) != 0 {
+                EmptyClipboard();
+                let ok = SetClipboardData(8, g) != 0;
+                CloseClipboard();
+                if !ok { GlobalFree(g); }
+                return ok;
+            }
+            Sleep(5);
+        }
+        GlobalFree(g);
+        false
+    }
+}
+
+pub fn file_name(jpg: bool) -> String {
+    let mut t = [0u16; 8];
+    unsafe { GetLocalTime(&mut t); }
+    format!("Stix {:04}-{:02}-{:02} at {:02}.{:02}.{:02}.{}", t[0], t[1], t[3], t[4], t[5], t[6], if jpg { "jpg" } else { "png" })
+}
+/// A path in `dir` that does not exist yet.
+pub fn free_path(dir: &str, name: &str) -> String {
+    let p = format!("{dir}\\{name}");
+    if !exists(&p) { return p; }
+    let (stem, ext) = name.rsplit_once('.').unwrap();
+    (2..).map(|i| format!("{dir}\\{stem} ({i}).{ext}")).find(|p| !exists(p)).unwrap()
+}
+
+pub fn ask_path(owner: H, dir: &str, jpg: bool) -> Option<String> {
+    let mut file = [0u16; 1024];
+    put_w(&mut file, &file_name(jpg));
+    let filter: Vec<u16> = "PNG picture\0*.png\0JPEG picture\0*.jpg;*.jpeg\0\0".encode_utf16().collect();
+    make_dirs(dir);
+    let (dir, ext) = (w(dir), w(if jpg { "jpg" } else { "png" }));
+    let mut o = OPENFILENAMEW { size: 152, owner, filter: filter.as_ptr(), filter_index: 1 + jpg as u32, file: file.as_mut_ptr(), max_file: 1024, dir: dir.as_ptr(), def_ext: ext.as_ptr(),
+        flags: 0x2 | 0x800 | 0x8 | 0x80000 | 0x4, ..Default::default() };
+    unsafe { CoInitializeEx(core::ptr::null_mut(), 2); }
+    if unsafe { GetSaveFileNameW(&mut o) } == 0 { return None; }
+    Some(from_w(&file))
+}
+
+pub fn save(path: &str, img: &Image) -> Result<(), String> {
+    let dir = parent(path);
+    if !make_dirs(dir) { return Err(format!("Stix can't create {dir}. Pick another folder.")); }
+    const fn codec(n: u32) -> GUID { GUID { a: n, b: 0x1A04, c: 0x11D3, d: [0x9A, 0x73, 0, 0, 0xF8, 0x1E, 0xF3, 0x2E] } }
+    const QUALITY: GUID = GUID { a: 0x1D5BE4B5, b: 0xFA4A, c: 0x452D, d: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB] };
+    let jpg = path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
+    unsafe {
+        let (mut token, mut bmp) = (0usize, core::ptr::null_mut());
+        let start = GdiplusStartupInput { version: 1, ..Default::default() };
+        if GdiplusStartup(&mut token, &start, core::ptr::null_mut()) != 0 { return Err("Windows could not start its picture encoder.".into()); }
+        let mut st = GdipCreateBitmapFromScan0(img.w, img.h, img.w * 4, 0x22009, img.px.as_ptr() as *const u8, &mut bmp);
+        if st == 0 {
+            let q = 93u32;
+            let ep = EncoderParameters { count: 1, guid: QUALITY, n: 1, ty: 4, value: &q as *const _ as _ };
+            st = GdipSaveImageToFile(bmp, w(path).as_ptr(), &codec(if jpg { 0x557CF401 } else { 0x557CF406 }), if jpg { &ep } else { null() });
+            GdipDisposeImage(bmp);
+        }
+        GdiplusShutdown(token);
+        if st == 0 { Ok(()) } else { Err(format!("Windows can't write to {dir}. Pick another folder.")) }
+    }
+}
+
+pub fn print(img: &Image) -> Result<(), String> {
+    unsafe {
+        // Return a device context, hide "Selection" and "Pages".
+        let mut p = PRINTDLGW { size: 120, flags: 0x100 | 0x4 | 0x8 | 0x40000, copies: 1, ..Default::default() };
+        if PrintDlgW(&mut p) == 0 || p.hdc == 0 { return Ok(()); }
+        let (pw, ph) = (GetDeviceCaps(p.hdc, 8), GetDeviceCaps(p.hdc, 10));
+        let dpi = GetDeviceCaps(p.hdc, 88) as f32;
+        // Actual size at 96 dpi, shrunk to fit the page if needed.
+        let k = (dpi / 96.0).min(pw as f32 / img.w as f32).min(ph as f32 / img.h as f32);
+        let (dw, dh) = ((img.w as f32 * k) as i32, (img.h as f32 * k) as i32);
+        let name = w("Stix screenshot");
+        let di = DOCINFOW { size: core::mem::size_of::<DOCINFOW>() as i32, name: name.as_ptr(), ..Default::default() };
+        let mut ok = StartDocW(p.hdc, &di) > 0;
+        if ok {
+            StartPage(p.hdc);
+            SetStretchBltMode(p.hdc, 4);
+            ok = StretchDIBits(p.hdc, (pw - dw) / 2, 0, dw, dh, 0, 0, img.w, img.h, img.px.as_ptr() as _, &bmi(img.w, -img.h), 0, SRCCOPY) > 0;
+            EndPage(p.hdc);
+            EndDoc(p.hdc);
+        }
+        DeleteDC(p.hdc);
+        for h in [p.devmode, p.devnames] { if h != 0 { GlobalFree(h); } }
+        if ok { Ok(()) } else { Err("The printer did not accept the picture. Check that it is on and connected.".into()) }
+    }
+}
+
+/// The modern folder picker.
+pub fn pick_folder(owner: H) -> Option<String> {
+    const CLSID: GUID = GUID { a: 0xDC1C5A9C, b: 0xE88A, c: 0x4DDE, d: [0xA5, 0xA1, 0x60, 0xF8, 0x2A, 0x20, 0xAE, 0xF7] };
+    const IID: GUID = GUID { a: 0xD57C7288, b: 0xD4AD, c: 0x4768, d: [0xBE, 0x02, 0x9D, 0x96, 0x95, 0x32, 0xD9, 0x60] };
+    type Obj = *mut *const usize;
+    unsafe {
+        CoInitializeEx(core::ptr::null_mut(), 2);
+        let mut d: Obj = core::ptr::null_mut();
+        if CoCreateInstance(&CLSID, core::ptr::null_mut(), 1, &IID, &mut d as *mut _ as *mut PVOID) != 0 { return None; }
+        macro_rules! call { ($o:expr, $i:expr, ($($t:ty),*), $($a:expr),*) => { core::mem::transmute::<usize, unsafe extern "system" fn(Obj $(, $t)*) -> i32>(*(*$o).add($i))($o $(, $a)*) } }
+        let mut out = None;
+        call!(d, 9, (u32), 0x20 | 0x40 | 0x800); // pick folders, real paths only
+        if call!(d, 3, (H), owner) == 0 {
+            let mut item: Obj = core::ptr::null_mut();
+            if call!(d, 20, (*mut Obj), &mut item) == 0 {
+                let mut s: *mut u16 = core::ptr::null_mut();
+                if call!(item, 5, (u32, *mut *mut u16), 0x80058000, &mut s) == 0 && !s.is_null() {
+                    out = Some(take_com_text(s));
+                }
+                call!(item, 2, (),);
+            }
+        }
+        call!(d, 2, (),);
+        out
+    }
+}
+
+pub fn open_url(u: &str) { unsafe { ShellExecuteW(0, w("open").as_ptr(), w(u).as_ptr(), null(), null(), 1); } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn saves_png_and_jpg_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("stix-test-{}", std::process::id()));
+        let d = dir.to_string_lossy().to_string();
+        let img = Image { w: 3, h: 2, px: vec![0xFF9922D2; 6] };
+        for (n, magic) in [("a.png", &b"\x89PNG"[..]), ("a.jpg", &b"\xFF\xD8\xFF"[..])] {
+            let p = free_path(&d, n);
+            save(&p, &img).unwrap();
+            assert!(std::fs::read(&p).unwrap().starts_with(magic));
+            assert_ne!(free_path(&d, n), p);
+        }
+        assert!(save("Q:\\nope\\x.png", &img).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

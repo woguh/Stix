@@ -1,0 +1,5 @@
+/target/
+*.pdb
+
+# The built app belongs in GitHub Releases, not in the source.
+/Stix.exe

@@ -1,0 +1,1473 @@
+//! The capture overlay: selection, drawing tools and toolbars.
+//!
+//! Only 32-pixel tiles that changed are recomposed and copied to the screen, so a drag costs the
+//! same on one small monitor as on three large ones.
+use core::sync::atomic::{AtomicBool, Ordering};
+use crate::{gfx::*, raster::*, settings::Settings, sys::*, win::*};
+
+pub const COLORS: [u32; 7] = [0xF0323C, 0xFF8A00, 0xFFD000, 0x1DB954, 0x2F7BFF, PURPLE, 0xFFFFFF];
+pub const THICKEST: i32 = 100;
+const TILE: i32 = 32;
+/// Rows composed at a time. One strip fits in the processor's cache and replaces a full-screen buffer.
+const STRIP: i32 = 128;
+fn note_px(thick: i32) -> f32 { 8.0 + 3.6 * thick as f32 }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Tool { Pen, Line, Arrow, Box, Marker, Text }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Btn { Tool(Tool), Color, Undo, Pin, Search, Print, Copy, Save, Close, Swatch(u8), Thick }
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Fx { None, Close, Copy, Save, Print, Pin, Search, Menu }
+
+const TOOLS: [Tool; 6] = [Tool::Pen, Tool::Line, Tool::Arrow, Tool::Box, Tool::Marker, Tool::Text];
+/// Left edge and width of each action. Copy is the usual way out, so it is the large one.
+const ACTIONS: [(Btn, f32, f32); 6] = [(Btn::Pin, 5.0, 36.0), (Btn::Search, 41.0, 36.0), (Btn::Print, 77.0, 36.0), (Btn::Save, 113.0, 36.0), (Btn::Copy, 153.0, 80.0), (Btn::Close, 237.0, 36.0)];
+
+fn tip(b: Btn) -> Option<(&'static str, &'static str)> {
+    Some(match b {
+        Btn::Tool(Tool::Pen) => ("Pen", "P"), Btn::Tool(Tool::Line) => ("Line", "L"), Btn::Tool(Tool::Arrow) => ("Arrow", "A"),
+        Btn::Tool(Tool::Box) => ("Rectangle", "R"), Btn::Tool(Tool::Marker) => ("Marker", "M"), Btn::Tool(Tool::Text) => ("Text", "T"),
+        Btn::Color => ("Color and thickness", "Scroll"), Btn::Undo => ("Undo", "Ctrl+Z"), Btn::Pin => ("Pin to screen", "Ctrl+T"),
+        Btn::Search => ("Copy and open Google image search", ""), Btn::Print => ("Print", "Ctrl+P"), Btn::Copy => ("Copy", "Ctrl+C"),
+        Btn::Save => ("Save", "Ctrl+S"), Btn::Close => ("Close", "Esc"), _ => return None,
+    })
+}
+
+// ---------------------------------------------------------------- marks
+
+#[derive(Clone)]
+pub struct Item { kind: Tool, color: u32, thick: i32, wd: f32, pts: Vec<(f32, f32)>, segs: Vec<[f32; 4]>, text: String, fpx: i32 }
+impl Item {
+    fn new(kind: Tool, color: u32, thick: i32, s: f32, p: (f32, f32)) -> Self {
+        let mut i = Item { kind, color, thick: 0, wd: 0.0, pts: vec![p], segs: vec![], text: String::new(), fpx: 0 };
+        if matches!(kind, Tool::Pen | Tool::Marker) { i.segs.push([p.0, p.1, p.0, p.1]); }
+        i.resize(thick, s);
+        i
+    }
+    /// Changes the thickness. An arrow's head and a note's letters grow with it.
+    fn resize(&mut self, thick: i32, s: f32) {
+        (self.thick, self.wd, self.fpx) = (thick, thick as f32 * s, (note_px(thick) * s) as i32);
+        if self.kind == Tool::Arrow { if let Some(&p) = self.pts.get(1) { self.stretch(p, false); } }
+    }
+    fn touches(&self, x: i32, y: i32, s: f32) -> bool {
+        if self.kind == Tool::Text { return self.frame(s).has(x, y); }
+        self.segs.iter().any(|q| seg_dist(x as f32 + 0.5, y as f32 + 0.5, q[0], q[1], q[2], q[3]) <= self.rad() + 5.0 * s)
+    }
+    /// The box around a note.
+    fn frame(&self, s: f32) -> Rect {
+        let line = text("Ag", Face::Note, self.fpx).h;
+        let (rows, wide) = self.text.split('\n').fold((0, 0), |(n, w), t| (n + 1, w.max(width(t, Face::Note, self.fpx))));
+        let (px, py) = ((9.0 * s) as i32, (4.0 * s) as i32);
+        Rect::wh(self.pts[0].0 as i32 - px, self.pts[0].1 as i32 - py, wide.max(self.fpx / 4) + 2 * px, rows * line + 2 * py)
+    }
+    /// Adds a point to a freehand stroke, smoothed through midpoints. Returns the changed part.
+    fn extend(&mut self, p: (f32, f32)) -> Vec<[f32; 4]> {
+        let q = *self.pts.last().unwrap();
+        if (p.0 - q.0).abs() + (p.1 - q.1).abs() < 1.0 { return vec![]; }
+        let mid = |a: (f32, f32), b: (f32, f32)| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let mut changed = vec![self.segs.pop().unwrap()];
+        let m1 = mid(q, p);
+        let m0 = if self.pts.len() > 1 { mid(self.pts[self.pts.len() - 2], q) } else { q };
+        let len = (m1.0 - m0.0).hypot(m1.1 - m0.1);
+        let n = ((len / 4.0).ceil() as i32).clamp(1, 24);
+        let mut a = m0;
+        for i in 1..=n {
+            let t = i as f32 / n as f32;
+            let u = 1.0 - t;
+            let b = (u * u * m0.0 + 2.0 * u * t * q.0 + t * t * m1.0, u * u * m0.1 + 2.0 * u * t * q.1 + t * t * m1.1);
+            self.segs.push([a.0, a.1, b.0, b.1]);
+            changed.push([a.0, a.1, b.0, b.1]);
+            a = b;
+        }
+        self.segs.push([m1.0, m1.1, p.0, p.1]);
+        changed.push([m1.0, m1.1, p.0, p.1]);
+        self.pts.push(p);
+        changed
+    }
+    /// Sets the far end of a line, arrow or rectangle.
+    fn stretch(&mut self, mut p: (f32, f32), straight: bool) {
+        let a = self.pts[0];
+        let (mut dx, mut dy) = (p.0 - a.0, p.1 - a.1);
+        if straight {
+            if self.kind == Tool::Box {
+                let m = dx.abs().max(dy.abs());
+                dx = m.copysign(dx); dy = m.copysign(dy);
+            } else {
+                let step = core::f32::consts::FRAC_PI_4;
+                let (ang, len) = ((dy.atan2(dx) / step).round() * step, dx.hypot(dy));
+                dx = ang.cos() * len; dy = ang.sin() * len;
+            }
+            p = (a.0 + dx, a.1 + dy);
+        }
+        self.pts.truncate(1);
+        self.pts.push(p);
+        self.segs = match self.kind {
+            Tool::Box => vec![[a.0, a.1, p.0, a.1], [p.0, a.1, p.0, p.1], [p.0, p.1, a.0, p.1], [a.0, p.1, a.0, a.1]],
+            Tool::Arrow => {
+                let len = dx.hypot(dy);
+                let head = (self.wd * 3.0 + 9.0).min(len * 0.6);
+                let ang = dy.atan2(dx);
+                let wing = |o: f32| [p.0, p.1, p.0 - head * (ang + o).cos(), p.1 - head * (ang + o).sin()];
+                vec![[a.0, a.1, p.0, p.1], wing(0.55), wing(-0.55)]
+            }
+            _ => vec![[a.0, a.1, p.0, p.1]],
+        };
+    }
+    fn paint(&self, c: &mut Canvas, scratch: &mut Vec<u8>) {
+        if self.kind == Tool::Text {
+            c.mask(&text(&self.text, Face::Note, self.fpx), self.pts[0].0 as i32, self.pts[0].1 as i32, self.color, 1.0);
+        } else if self.kind == Tool::Marker { c.strokes(&self.segs, self.wd * 4.0, self.color, 0.42, scratch) }
+        else { c.strokes(&self.segs, self.wd, self.color, 1.0, scratch) }
+    }
+    fn rad(&self) -> f32 { (if self.kind == Tool::Marker { self.wd * 4.0 } else { self.wd }) / 2.0 + 2.0 }
+    fn shifted(&self, x: f32, y: f32) -> Item {
+        let mut i = self.clone();
+        for p in &mut i.pts { p.0 += x; p.1 += y; }
+        for s in &mut i.segs { s[0] += x; s[1] += y; s[2] += x; s[3] += y; }
+        i
+    }
+}
+
+// ---------------------------------------------------------------- damage
+
+pub struct Tiles { cols: i32, rows: i32, w: i32, h: i32, on: Vec<bool> }
+impl Tiles {
+    pub fn new(w: i32, h: i32) -> Self {
+        let (cols, rows) = ((w + TILE - 1) / TILE, (h + TILE - 1) / TILE);
+        Tiles { cols, rows, w, h, on: vec![false; (cols * rows) as usize] }
+    }
+    fn span(&self, r: &Rect) -> (i32, i32, i32, i32) {
+        (r.l.max(0) / TILE, r.t.max(0) / TILE, ((r.r.min(self.w) + TILE - 1) / TILE).min(self.cols), ((r.b.min(self.h) + TILE - 1) / TILE).min(self.rows))
+    }
+    pub fn rect(&mut self, r: &Rect) {
+        if r.empty() || r.r <= 0 || r.b <= 0 { return; }
+        let (x0, y0, x1, y1) = self.span(r);
+        for y in y0..y1 { for x in x0..x1 { self.on[(y * self.cols + x) as usize] = true; } }
+    }
+    pub fn seg(&mut self, s: &[f32; 4], rad: f32) {
+        let n = (((s[2] - s[0]).hypot(s[3] - s[1])) / 48.0).ceil().max(1.0);
+        let at = |t: f32| (s[0] + (s[2] - s[0]) * t, s[1] + (s[3] - s[1]) * t);
+        for i in 0..n as i32 {
+            let (a, b) = (at(i as f32 / n), at((i + 1) as f32 / n));
+            self.rect(&Rect::new((a.0.min(b.0) - rad) as i32 - 1, (a.1.min(b.1) - rad) as i32 - 1, (a.0.max(b.0) + rad) as i32 + 2, (a.1.max(b.1) + rad) as i32 + 2));
+        }
+    }
+    /// Tiles whose inside/outside state differs between two selections.
+    pub fn swap(&mut self, a: Rect, b: Rect) {
+        if a == b { return; }
+        for (r, o) in [(a, b), (b, a)] {
+            if r.empty() { continue; }
+            let (x0, y0, x1, y1) = self.span(&r);
+            for y in y0..y1 { for x in x0..x1 {
+                let t = Rect::wh(x * TILE, y * TILE, TILE, TILE).and(&Rect::new(0, 0, self.w, self.h));
+                let (p, q) = (r.and(&t), o.and(&t));
+                if p != q && !(p.empty() && q.empty()) { self.on[(y * self.cols + x) as usize] = true; }
+            } }
+        }
+    }
+    /// Clears the grid and returns what was marked as a few merged rectangles.
+    pub fn take(&mut self) -> Vec<Rect> {
+        let mut out: Vec<Rect> = vec![];
+        let mut open: Vec<usize> = vec![];
+        for y in 0..self.rows {
+            let mut next = vec![];
+            let mut x = 0;
+            while x < self.cols {
+                if !self.on[(y * self.cols + x) as usize] { x += 1; continue; }
+                let x0 = x;
+                while x < self.cols && self.on[(y * self.cols + x) as usize] { x += 1; }
+                let r = Rect::new(x0 * TILE, y * TILE, (x * TILE).min(self.w), ((y + 1) * TILE).min(self.h));
+                match open.iter().find(|&&i| out[i].l == r.l && out[i].r == r.r) {
+                    Some(&i) => { out[i].b = r.b; next.push(i); }
+                    None => { out.push(r); next.push(out.len() - 1); }
+                }
+            }
+            open = next;
+        }
+        self.on.fill(false);
+        out
+    }
+}
+
+// ---------------------------------------------------------------- chrome
+
+#[derive(Clone, Copy, PartialEq, Default, Debug)]
+pub struct Bars { v: Rect, h: Rect }
+
+/// Everything drawn on top of the picture. Two equal values draw the same pixels, so comparing
+/// this frame with the last one says exactly what to repaint.
+#[derive(Clone, PartialEq, Default)]
+struct Chrome {
+    s: f32, sel: Rect, label: Option<(Rect, String)>, bars: Option<Bars>, t: f32, hover: Option<Btn>, tool: Option<Tool>,
+    color: u8, thick: i32, undo: bool, pal: Option<Rect>, tip: Option<(Rect, Btn)>, hint: Option<Rect>, caret: Option<(Rect, u32)>, gauge: Option<Gauge>, brush: Option<Brush>, boxes: Vec<Rect>,
+}
+/// The size as a number, by the pointer while scrolling. `dot` adds a sample when there is no brush.
+#[derive(Clone, PartialEq)]
+struct Gauge { r: Rect, label: String, dot: i32, color: u32, a: f32 }
+/// Stands in for the pointer while a tool is in hand: a circle as wide as the mark it will make,
+/// or for text a cursor as tall as the letters.
+#[derive(Clone, PartialEq)]
+struct Brush { r: Rect, d: f32, color: u32, a: f32, note: bool }
+
+pub fn place_bars(sel: Rect, m: Rect, s: f32) -> Bars {
+    let d = |v: f32| (v * s).round() as i32;
+    let (gap, edge) = (d(15.0), d(8.0));
+    let (vw, vh) = (d(46.0), d(5.0 + 36.0 * 6.0 + 9.0 + 36.0 * 2.0 + 5.0));
+    let (hw, hh) = (d(278.0), d(46.0));
+    let clampx = |x: i32, w: i32| x.min(m.r - edge - w).max(m.l + edge);
+    let clampy = |y: i32, h: i32| y.min(m.b - edge - h).max(m.t + edge);
+    let hy = if sel.b + gap + hh <= m.b - edge { sel.b + gap } else { sel.b - gap - hh };
+    let vx = if sel.r + gap + vw <= m.r - edge { sel.r + gap } else { sel.r - gap - vw };
+    let mut h = Rect::wh(clampx(sel.r - hw, hw), clampy(hy, hh), hw, hh);
+    let mut v = Rect::wh(clampx(vx, vw), clampy(sel.b - vh, vh), vw, vh);
+    if !v.grow(d(6.0)).and(&h).empty() {
+        // Stack the tools above the actions if there is room, otherwise put the actions beside them.
+        let up = h.t - d(8.0) - vh;
+        if up >= m.t + edge { v = Rect::wh(v.l, up, vw, vh); }
+        else {
+            let left = v.l - d(8.0) - hw;
+            h = Rect::wh(if left >= m.l + edge { left } else { v.r + d(8.0) }, h.t, hw, hh);
+        }
+    }
+    Bars { v, h }
+}
+
+fn buttons(b: &Bars, s: f32) -> Vec<(Btn, Rect)> {
+    let d = |v: f32| (v * s).round() as i32;
+    let mut out = Vec::with_capacity(14);
+    let cell = |i: usize, extra: f32| Rect::wh(b.v.l + d(5.0), b.v.t + d(5.0 + 36.0 * i as f32 + extra), d(36.0), d(36.0));
+    for (i, t) in TOOLS.iter().enumerate() { out.push((Btn::Tool(*t), cell(i, 0.0))); }
+    out.push((Btn::Color, cell(6, 9.0)));
+    out.push((Btn::Undo, cell(7, 9.0)));
+    for (a, x, w) in ACTIONS { out.push((a, Rect::wh(b.h.l + d(x), b.h.t + d(5.0), d(w), d(36.0)))); }
+    out
+}
+fn palette(p: &Rect, s: f32) -> Vec<(Btn, Rect)> {
+    let d = |v: f32| (v * s).round() as i32;
+    let mut out: Vec<_> = (0..7).map(|i| (Btn::Swatch(i), Rect::wh(p.l + d(8.0 + 26.0 * i as f32), p.t + d(8.0), d(26.0), d(48.0)))).collect();
+    out.push((Btn::Thick, Rect::wh(p.l + d(8.0), p.t + d(60.0), d(182.0), d(34.0))));
+    out
+}
+/// Ends of the thickness slider's track inside its button.
+fn track(r: &Rect, s: f32) -> (f32, f32) { (r.l as f32 + 6.0 * s, r.r as f32 - 34.0 * s) }
+
+type P = &'static [(f32, f32)];
+fn icon(b: Btn) -> &'static [P] {
+    match b {
+        Btn::Tool(Tool::Pen) => &[&[(3.6, 16.4), (4.7, 12.2), (13.4, 3.5), (16.5, 6.6), (7.8, 15.3), (3.6, 16.4)], &[(11.3, 5.6), (14.4, 8.7)]],
+        Btn::Tool(Tool::Line) => &[&[(4.0, 16.0), (16.0, 4.0)]],
+        Btn::Tool(Tool::Arrow) => &[&[(4.0, 16.0), (16.0, 4.0)], &[(8.8, 4.0), (16.0, 4.0), (16.0, 11.2)]],
+        Btn::Tool(Tool::Box) => &[&[(3.2, 5.0), (16.8, 5.0), (16.8, 15.0), (3.2, 15.0), (3.2, 5.0)]],
+        Btn::Tool(Tool::Marker) => &[&[(7.2, 8.6), (12.6, 3.2), (16.8, 7.4), (11.4, 12.8), (7.2, 8.6), (5.6, 12.0), (8.0, 14.4), (11.4, 12.8)], &[(3.4, 17.0), (12.4, 17.0)]],
+        Btn::Tool(Tool::Text) => &[&[(4.0, 6.0), (4.0, 3.8), (16.0, 3.8), (16.0, 6.0)], &[(10.0, 3.8), (10.0, 16.2)], &[(7.6, 16.2), (12.4, 16.2)]],
+        Btn::Undo => &[&[(7.4, 3.6), (3.8, 7.2), (7.4, 10.8)], &[(3.8, 7.2), (11.6, 7.2), (13.8, 7.8), (15.5, 9.4), (16.1, 11.6), (15.5, 13.8), (13.8, 15.4), (11.6, 16.0), (7.0, 16.0)]],
+        Btn::Pin => &[&[(6.4, 3.2), (13.6, 3.2)], &[(7.8, 3.2), (7.8, 8.4), (5.2, 11.8), (14.8, 11.8), (12.2, 8.4), (12.2, 3.2)], &[(10.0, 11.8), (10.0, 17.2)]],
+        Btn::Search => &[&[(13.9, 8.7), (13.5, 10.7), (12.4, 12.4), (10.7, 13.5), (8.7, 13.9), (6.7, 13.5), (5.0, 12.4), (3.9, 10.7), (3.5, 8.7), (3.9, 6.7), (5.0, 5.0), (6.7, 3.9), (8.7, 3.5), (10.7, 3.9), (12.4, 5.0), (13.5, 6.7), (13.9, 8.7)], &[(12.6, 12.6), (16.8, 16.8)]],
+        Btn::Print => &[&[(6.0, 7.2), (6.0, 3.2), (14.0, 3.2), (14.0, 7.2)], &[(6.0, 14.0), (3.2, 14.0), (3.2, 7.2), (16.8, 7.2), (16.8, 14.0), (14.0, 14.0)], &[(6.0, 11.4), (14.0, 11.4), (14.0, 16.8), (6.0, 16.8), (6.0, 11.4)]],
+        Btn::Copy => &[&[(7.2, 7.2), (16.8, 7.2), (16.8, 16.8), (7.2, 16.8), (7.2, 7.2)], &[(4.4, 12.8), (3.2, 12.8), (3.2, 3.2), (12.8, 3.2), (12.8, 4.4)]],
+        Btn::Save => &[&[(10.0, 3.0), (10.0, 12.2)], &[(6.2, 8.6), (10.0, 12.4), (13.8, 8.6)], &[(3.4, 13.2), (3.4, 16.8), (16.6, 16.8), (16.6, 13.2)]],
+        Btn::Close => &[&[(4.8, 4.8), (15.2, 15.2)], &[(15.2, 4.8), (4.8, 15.2)]],
+        _ => &[],
+    }
+}
+
+fn panel(c: &mut Canvas, r: Rect, s: f32) {
+    let (x, y, w, h) = (r.l as f32, r.t as f32, r.w() as f32, r.h() as f32);
+    let e = s.round().max(1.0);
+    c.shadow(x, y + 3.0 * s, w, h, 10.0 * s, 16.0 * s, 0.5);
+    c.rrect(x, y, w, h, 10.0 * s, DEEP, 1.0);
+    c.rrect(x + e, y + e, w - 2.0 * e, h - 2.0 * e, 10.0 * s - e, PLUM, 1.0);
+}
+
+impl Chrome {
+    fn bars_now(&self) -> Option<Bars> {
+        // Slides out of the frame as it appears.
+        let k = ((1.0 - ease(self.t)) * 12.0 * self.s).round() as i32;
+        self.bars.map(|b| Bars { v: b.v.shift(-k, 0), h: b.h.shift(0, -k) })
+    }
+    fn damage(&self, d: &mut Tiles) {
+        let pad = (22.0 * self.s) as i32 + 2;
+        if let Some((r, _)) = &self.label { d.rect(&r.grow(2)); }
+        if let Some(b) = self.bars_now() { d.rect(&b.v.grow(pad)); d.rect(&b.h.grow(pad)); }
+        if let Some(p) = &self.pal { d.rect(&p.grow(pad)); }
+        if let Some((r, _)) = &self.tip { d.rect(&r.grow(2)); }
+        if let Some(r) = &self.hint { d.rect(&r.grow(2)); }
+        if let Some((r, _)) = &self.caret { d.rect(&r.grow(3)); }
+        let k = (3.0 * self.s) as i32 + 2;
+        for r in &self.boxes { for q in [Rect::new(r.l, r.t, r.r, r.t), Rect::new(r.l, r.b, r.r, r.b), Rect::new(r.l, r.t, r.l, r.b), Rect::new(r.r, r.t, r.r, r.b)] { d.rect(&q.grow(k)); } }
+    }
+    /// The frame around the selection, limited to what a change from `self` to `new` touches. An
+    /// edge that stays on its line only changes at its ends and at the grip in its middle.
+    fn frame_damage(&self, new: &Chrome, d: &mut Tiles) {
+        let (a, b, s) = (self.sel, new.sel, self.s.max(new.s));
+        if a == b && self.s == new.s { return; }
+        let (j, end, grip) = ((5.0 * s) as i32 + 2, (19.0 * s) as i32 + 2, (12.0 * s) as i32 + 2);
+        // Small ones shrink their brackets and drop their grips, so nothing about them is fixed.
+        let big = |r: &Rect| r.w().min(r.h()) as f32 > 100.0 * s;
+        let part = self.s == new.s && big(&a) && big(&b);
+        let mut edge = |at: (i32, i32), p: (i32, i32), q: (i32, i32), gone: (bool, bool), flat: bool| {
+            let mut mark = |at: i32, lo: i32, hi: i32| d.rect(&if flat { Rect::new(lo, at - j, hi, at + j) } else { Rect::new(at - j, lo, at + j, hi) });
+            if part && at.0 == at.1 {
+                if p.0 != q.0 { mark(at.0, p.0.min(q.0) - j, p.0.max(q.0) + end); }
+                if p.1 != q.1 { mark(at.0, p.1.min(q.1) - end, p.1.max(q.1) + j); }
+                for m in [(p.0 + p.1) / 2, (q.0 + q.1) / 2] { if p != q { mark(at.0, m - grip, m + grip); } }
+            } else {
+                if !gone.0 { mark(at.0, p.0 - j, p.1 + j); }
+                if !gone.1 { mark(at.1, q.0 - j, q.1 + j); }
+            }
+        };
+        let gone = (a.empty(), b.empty());
+        edge((a.t, b.t), (a.l, a.r), (b.l, b.r), gone, true);
+        edge((a.b, b.b), (a.l, a.r), (b.l, b.r), gone, true);
+        edge((a.l, b.l), (a.t, a.b), (b.t, b.b), gone, false);
+        edge((a.r, b.r), (a.t, a.b), (b.t, b.b), gone, false);
+    }
+    fn paint(&self, c: &mut Canvas, scratch: &mut Vec<u8>) {
+        let s = self.s;
+        let r = self.sel;
+        if !r.empty() {
+            let wd = (1.6 * s).max(1.0).round();
+            let (l, t, rr, b) = (r.l as f32 - wd / 2.0, r.t as f32 - wd / 2.0, r.r as f32 + wd / 2.0, r.b as f32 + wd / 2.0);
+            let sticks = [[l, t, rr, t], [l, b, rr, b], [l, t, l, b], [rr, t, rr, b]];
+            for q in &sticks { c.stick(q[0], q[1], q[2], q[3], wd + 2.0 * s.max(1.0), PLUM, 0.5); }
+            for q in &sticks { c.stick(q[0], q[1], q[2], q[3], wd, WHITE, 1.0); }
+            // The logo's corner brackets, then a grip on each side long enough to pull.
+            let (rw, rh) = (r.w() as f32, r.h() as f32);
+            let (gx, gy, g) = ((15.0 * s).min(rw / 3.0), (15.0 * s).min(rh / 3.0), 8.0 * s);
+            let (cx, cy) = ((l + rr) / 2.0, (t + b) / 2.0);
+            let mut hold = vec![];
+            for (x, dx) in [(l, gx), (rr, -gx)] { for (y, dy) in [(t, gy), (b, -gy)] { hold.push([x, y, x + dx, y]); hold.push([x, y, x, y + dy]); } }
+            if rw > 80.0 * s { hold.push([cx - g, t, cx + g, t]); hold.push([cx - g, b, cx + g, b]); }
+            if rh > 80.0 * s { hold.push([l, cy - g, l, cy + g]); hold.push([rr, cy - g, rr, cy + g]); }
+            for (w, col) in [(7.0, WHITE), (4.0, PURPLE)] { for q in &hold { c.stick(q[0], q[1], q[2], q[3], w * s, col, 1.0); } }
+        }
+        for r in &self.boxes { dashes(c, r, s); }
+        if let Some(b) = &self.brush { b.paint(c, s); }
+        let pill = |c: &mut Canvas, r: &Rect| {
+            let (x, y, w, h, e) = (r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, s.round().max(1.0));
+            c.rrect(x, y, w, h, 6.0 * s, DEEP, 1.0);
+            c.rrect(x + e, y + e, w - 2.0 * e, h - 2.0 * e, 6.0 * s - e, PLUM, 1.0);
+        };
+        if let Some((r, t)) = &self.label {
+            pill(c, r);
+            let y = r.t + (r.h() - text("0", Face::Bold, (13.0 * s) as i32).h) / 2;
+            each_digit(t, (13.0 * s) as i32, |m, x| c.mask(m, r.l + (8.0 * s) as i32 + x, y, WHITE, 1.0));
+        }
+        if let Some((r, col)) = &self.caret { c.rrect(r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, r.w() as f32 / 2.0, *col, 1.0); }
+        if let Some(r) = &self.hint {
+            pill(c, r);
+            let m = text(HINT, Face::Ui, (14.0 * s) as i32);
+            c.mask(&m, r.l + (14.0 * s) as i32, r.t + (r.h() - m.h) / 2, WHITE, 1.0);
+        }
+        if let Some(b) = self.bars_now() {
+            c.alpha = ease(self.t);
+            panel(c, b.v, s);
+            panel(c, b.h, s);
+            let d = |v: f32| v * s;
+            c.rrect(b.v.l as f32 + d(11.0), b.v.t as f32 + d(5.0 + 216.0 + 4.0), d(24.0), s.round().max(1.0), 0.0, DEEP, 1.0);
+            for (btn, r) in buttons(&b, s) { self.button(c, btn, r, scratch); }
+            c.alpha = 1.0;
+        }
+        if let Some(p) = &self.pal {
+            panel(c, *p, s);
+            for (btn, r) in palette(p, s) { self.button(c, btn, r, scratch); }
+        }
+        if let Some((r, b)) = &self.tip {
+            pill(c, r);
+            let (name, key) = tip(*b).unwrap();
+            let f = (13.0 * s) as i32;
+            let m = text(name, Face::Ui, f);
+            let y = r.t + (r.h() - m.h) / 2;
+            c.mask(&m, r.l + (9.0 * s) as i32, y, WHITE, 1.0);
+            if !key.is_empty() { c.mask(&text(key, Face::Ui, f), r.l + (19.0 * s) as i32 + width(name, Face::Ui, f), y, MUTED, 1.0); }
+        }
+        if let Some(g) = &self.gauge {
+            pill(c, &g.r);
+            let mid = (g.r.t + g.r.b) as f32 / 2.0;
+            let mut x = g.r.l + (10.0 * s) as i32;
+            if g.dot > 0 { let cx = (x + g.dot / 2) as f32; c.stick(cx, mid, cx, mid, g.dot as f32, g.color, g.a); x += g.dot + (8.0 * s) as i32; }
+            let m = text(&g.label, Face::Bold, (13.0 * s) as i32);
+            c.mask(&m, x, g.r.t + (g.r.h() - m.h) / 2, WHITE, 1.0);
+        }
+    }
+    fn button(&self, c: &mut Canvas, b: Btn, r: Rect, scratch: &mut Vec<u8>) {
+        if r.grow(2).and(&c.clip).empty() { return; }
+        let s = self.s;
+        let (x, y, w, h) = (r.l as f32, r.t as f32, r.w() as f32, r.h() as f32);
+        let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+        let on = match b { Btn::Tool(t) => self.tool == Some(t), Btn::Color => self.pal.is_some(), Btn::Swatch(i) => self.color == i, _ => false };
+        let (off, hot) = (b == Btn::Undo && !self.undo, self.hover == Some(b));
+        // Lilac marks the tool in hand; purple marks the button to press.
+        let tool_on = on && matches!(b, Btn::Tool(_));
+        let tile = if tool_on { Some(LILAC) } else if b == Btn::Copy { Some(if hot { LIFT } else { PURPLE }) }
+            else if matches!(b, Btn::Swatch(_) | Btn::Thick) || off { None } else if hot || on { Some(RAISE) } else { None };
+        if let Some(col) = tile { c.rrect(x + s, y + s, w - 2.0 * s, h - 2.0 * s, 7.0 * s, col, 1.0); }
+        match b {
+            // The current color at the current thickness.
+            Btn::Color => { let k = 6.0 * s; c.stick(cx - k, cy + k, cx + k, cy - k, (self.thick as f32).clamp(2.5, 13.0) * s, COLORS[self.color as usize], 1.0) }
+            Btn::Swatch(i) => {
+                let k = if on { 14.0 } else if hot { 12.0 } else { 9.0 } * s;
+                c.stick(cx, y + 24.0 * s - k, cx, y + 24.0 * s + k, 11.0 * s, COLORS[i as usize], 1.0);
+                if on { c.stick(cx - 3.0 * s, y + 47.0 * s, cx + 3.0 * s, y + 47.0 * s, 2.5 * s, LILAC, 1.0); }
+            }
+            Btn::Thick => {
+                let (x0, x1) = track(&r, s);
+                let t = Math::sqrt((self.thick - 1) as f32 / (THICKEST - 1) as f32);
+                let k = x0 + (x1 - x0) * t;
+                c.wedge(x0, x1, cy, 2.0 * s, 14.0 * s, DEEP);
+                if k - x0 > 1.0 { c.wedge(x0, k, cy, 2.0 * s, (2.0 + 12.0 * t) * s, LIFT); }
+                let l = if hot { 11.0 } else { 9.5 } * s;
+                c.stick(k, cy - l, k, cy + l, 9.0 * s, PLUM, 1.0);
+                c.stick(k, cy - l, k, cy + l, 5.0 * s, LILAC, 1.0);
+                let n = format!("{}", self.thick);
+                let f = (14.0 * s) as i32;
+                let m = text(&n, Face::Bold, f);
+                c.mask(&m, r.r - (4.0 * s) as i32 - width(&n, Face::Bold, f), cy as i32 - m.h / 2, WHITE, 1.0);
+            }
+            _ => {
+                let u = s * 0.95;
+                let cx = if b == Btn::Copy {
+                    let m = text("Copy", Face::Bold, (14.0 * s) as i32);
+                    c.mask(&m, (x + 36.0 * s) as i32, cy as i32 - m.h / 2, WHITE, 1.0);
+                    x + 20.0 * s
+                } else { cx };
+                let (ox, oy) = (cx - 10.0 * u, cy - 10.0 * u);
+                let segs: Vec<[f32; 4]> = icon(b).iter().flat_map(|p| p.windows(2)).map(|q| [ox + q[0].0 * u, oy + q[0].1 * u, ox + q[1].0 * u, oy + q[1].1 * u]).collect();
+                c.strokes(&segs, 1.7 * s, if tool_on { PLUM } else if b == Btn::Copy { WHITE } else { LILAC }, if off { 0.3 } else { 1.0 }, scratch);
+            }
+        }
+    }
+}
+/// A dashed box made of small sticks. The dashes are spaced so that every corner is a full bracket.
+fn dashes(c: &mut Canvas, r: &Rect, s: f32) {
+    let (l, t, rr, b) = (r.l as f32, r.t as f32, r.r as f32, r.b as f32);
+    for (wd, col) in [(3.8, WHITE), (1.8, PURPLE)] {
+        for (x0, y0, x1, y1) in [(l, t, rr, t), (l, b, rr, b), (l, t, l, b), (rr, t, rr, b)] {
+            let len = (x1 - x0) + (y1 - y0);
+            let n = (len / (11.0 * s)).round().max(1.0);
+            let (ux, uy) = ((x1 - x0) / len, (y1 - y0) / len);
+            for i in 0..=n as i32 {
+                let at = i as f32 * len / n;
+                let (p, q) = ((at - 3.0 * s).max(0.0), (at + 3.0 * s).min(len));
+                c.stick(x0 + ux * p, y0 + uy * p, x0 + ux * q, y0 + uy * q, wd * s, col, 1.0);
+            }
+        }
+    }
+}
+impl Brush {
+    fn paint(&self, c: &mut Canvas, s: f32) {
+        let (cx, cy) = ((self.r.l + self.r.r) as f32 / 2.0, (self.r.t + self.r.b) as f32 / 2.0);
+        let edge = |c: &mut Canvas, q: [f32; 4], w: f32, col: u32| c.stick(q[0], q[1], q[2], q[3], w * s, col, if col == PLUM { 0.6 } else { 1.0 });
+        if self.note {
+            let (h, k) = (self.d / 2.0, 4.0 * s);
+            for (w, col) in [(6.0, PLUM), (4.0, WHITE), (2.0, self.color)] { for q in [[cx, cy - h, cx, cy + h], [cx - k, cy - h, cx + k, cy - h], [cx - k, cy + h, cx + k, cy + h]] { edge(c, q, w, col); } }
+            return;
+        }
+        let r = self.d / 2.0;
+        if self.a > 0.0 { c.stick(cx, cy, cx, cy, self.d, self.color, self.a); }
+        // The rim sits just outside, so the inside is exactly the size of the mark.
+        let o = r + 0.8 * s;
+        for (w, col, a) in [(3.4, PLUM, 0.6), (1.5, WHITE, 1.0)] {
+            c.ring(cx - o, cy - o, 2.0 * o, 2.0 * o, o, w * s, col, a);
+            // The logo's crosshair, which keeps even a one-pixel brush easy to find.
+            for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] { let (n, f) = (o + 4.0 * s, o + 8.0 * s); edge(c, [cx + x * n, cy + y * n, cx + x * f, cy + y * f], w, col); }
+        }
+    }
+}
+fn ease(t: f32) -> f32 { let u = 1.0 - t; 1.0 - u * u * u }
+const HINT: &str = "Drag to select an area. Enter takes the whole screen, Esc cancels.";
+
+// ---------------------------------------------------------------- overlay
+
+/// One step of undo: add a mark, take one away, or put back how one looked.
+enum Op { Put(usize, Item), Cut(usize), Swap(usize, Item) }
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mode { Idle, Selecting(i32, i32), Moving(i32, i32, Rect), Resizing(u8, i32, i32, Rect), Drawing, Carrying(i32, i32, bool) }
+impl Mode { fn shows_bars(self) -> bool { matches!(self, Mode::Idle | Mode::Drawing | Mode::Carrying(..)) } }
+
+/// Posted when the other screens have been copied too.
+pub const COPIED: u32 = 0x8006;
+/// True while another thread is still copying them.
+static COPYING: AtomicBool = AtomicBool::new(false);
+
+/// One window per screen. The first is under the pointer and holds the keyboard focus. Copying the
+/// screen is most of the wait, so that one is shown before the others are even copied.
+struct View { hwnd: H, dc: H, r: Rect, s: f32, ready: bool }
+
+pub struct Overlay {
+    pub hwnd: H, wdc: H, pub open: bool, views: Vec<View>, turn: usize, ox: i32, oy: i32, w: i32, h: i32, shot: Option<Dib>, strip: Option<Dib>,
+    sel: Rect, mode: Mode, tool: Option<Tool>, pub color: u8, pub thick: i32, gauge: Option<Tool>, spin: i32, pointer: usize, busy: bool,
+    /// The note whose box is showing, the one opened for editing, the one being dragged (`None` is
+    /// the one being typed), and the mark that scrolling is changing.
+    picked: Option<usize>, editing: Option<(usize, Item)>, held: Option<(Option<usize>, Item)>, run: Option<usize>, items: Vec<Item>, undos: Vec<Op>, redos: Vec<Op>, cur: Option<Item>,
+    hover: Option<Btn>, pressed: Option<Btn>, pal: bool, tip_on: bool, caret_on: bool, bars_t: f32, motion: bool,
+    mouse: (i32, i32), dim: u32, tiles: Tiles, last: Chrome, scratch: Vec<u8>, full: bool,
+    /// What reached the screen, for tests and pictures.
+    #[cfg(any(test, feature = "dev"))] view: Vec<u32>,
+}
+
+impl Overlay {
+    pub fn new(hwnd: H) -> Self {
+        Overlay { hwnd, wdc: if hwnd != 0 { unsafe { GetDC(hwnd) } } else { 0 }, open: false, views: vec![], turn: 0, ox: 0, oy: 0, w: 0, h: 0, shot: None, strip: None, sel: Rect::default(), mode: Mode::Idle,
+            tool: None, color: 0, thick: 4, gauge: None, spin: 0, pointer: 32512, busy: false, picked: None, editing: None, held: None, run: None, items: vec![], undos: vec![], redos: vec![], cur: None, hover: None, pressed: None, pal: false, tip_on: false, caret_on: true, bars_t: 0.0,
+            motion: true, mouse: (0, 0), dim: 115, tiles: Tiles::new(1, 1), last: Chrome::default(), scratch: vec![], full: false, #[cfg(any(test, feature = "dev"))] view: vec![] }
+    }
+    /// Gives back everything a capture needed, including the window's own surface.
+    pub fn free(&mut self) {
+        if self.open { return; }
+        settle();
+        (self.shot, self.strip, self.scratch, self.items, self.undos, self.redos) = (None, None, vec![], vec![], vec![], vec![]);
+        self.tiles = Tiles::new(1, 1);
+        unsafe { SetWindowPos(self.hwnd, 0, 0, 0, 1, 1, 0x4 | 0x10); }
+    }
+
+    /// Freezes the screen under the pointer into memory. `show` sends for the others.
+    pub fn grab(&mut self, pointer: bool) -> bool {
+        unsafe {
+            let (x, y, w, h) = (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79));
+            settle();
+            if !self.alloc(x, y, w, h) { return false; }
+            let at = cursor_pos();
+            let mut all = monitors();
+            if all.is_empty() { all.push(RECT { l: x, t: y, r: x + w, b: y + h }); }
+            if let Some(i) = all.iter().position(|m| Rect::new(m.l, m.t, m.r, m.b).has(at.x, at.y)) { all.swap(0, i); }
+            self.views = all.iter().enumerate().map(|(i, m)| View { hwnd: 0, dc: 0, r: Rect::new(m.l - x, m.t - y, m.r - x, m.b - y), s: monitor_at(m.l, m.t).2, ready: i == 0 }).collect();
+            let shot = self.shot.as_ref().unwrap();
+            let ok = copy_screen(shot.dc, self.views[0].r, x, y);
+            if pointer {
+                let mut ci = CURSORINFO { size: 24, ..Default::default() };
+                if GetCursorInfo(&mut ci) != 0 && ci.flags == 1 {
+                    let mut ii = ICONINFO::default();
+                    if GetIconInfo(ci.cursor, &mut ii) != 0 {
+                        DrawIconEx(shot.dc, ci.pt.x - x - ii.x as i32, ci.pt.y - y - ii.y as i32, ci.cursor, 0, 0, 0, 0, 3);
+                        DeleteObject(ii.mask);
+                        if ii.color != 0 { DeleteObject(ii.color); }
+                    }
+                }
+            }
+            GdiFlush();
+            ok
+        }
+    }
+    /// Copies the remaining screens without holding up the first.
+    fn copy_others(&mut self) {
+        let rest: Vec<Rect> = self.views[1..].iter().map(|v| v.r).collect();
+        let (hwnd, dc, x, y) = (self.hwnd, self.shot.as_ref().map_or(0, |s| s.dc), self.ox, self.oy);
+        self.turn += 1;
+        if rest.is_empty() { return self.copied(self.turn); }
+        let turn = self.turn;
+        COPYING.store(true, Ordering::Release);
+        let job = move || {
+            for r in &rest { copy_screen(dc, *r, x, y); }
+            COPYING.store(false, Ordering::Release);
+            unsafe { PostMessageW(hwnd, COPIED, turn, 0); }
+        };
+        if !spawn(Box::new(job.clone())) { job(); }
+    }
+    /// Every screen is in memory: covers the others, and only now takes the keyboard, so that no
+    /// title bar was caught in its inactive color.
+    pub fn copied(&mut self, turn: usize) {
+        if !self.open || turn != self.turn { return; }
+        for i in 1..self.views.len() {
+            let r = self.views[i].r;
+            unsafe {
+                let h = CreateWindowExW(0x8 | 0x80 | 0x80000 | 0x0800_0000, w("StixSide").as_ptr(), w("Stix").as_ptr(), 0x8000_0000, r.l + self.ox, r.t + self.oy, r.w(), r.h(), 0, 0, inst(), core::ptr::null_mut());
+                SetLayeredWindowAttributes(h, 0, 0, 2);
+                SetWindowPos(h, -1, 0, 0, 0, 0, 0x1 | 0x2 | 0x10 | 0x40);
+                (self.views[i].hwnd, self.views[i].dc, self.views[i].ready) = (h, GetDC(h), true);
+                self.compose(r);
+                ValidateRect(h, core::ptr::null());
+                SetLayeredWindowAttributes(h, 0, 255, 2);
+            }
+        }
+        unsafe { SetForegroundWindow(self.hwnd); }
+    }
+    /// Turns a position inside one of the windows into one on the picture.
+    pub fn locate(&self, h: H, x: i32, y: i32) -> (i32, i32) { self.views.iter().find(|v| v.hwnd == h).map_or((x, y), |v| (x + v.r.l, y + v.r.t)) }
+    /// Repaints part of one window.
+    pub fn repaint(&mut self, h: H, r: Rect) { if self.open { let (x, y) = self.locate(h, 0, 0); self.compose(r.shift(x, y)); } }
+    fn alloc(&mut self, x: i32, y: i32, w: i32, h: i32) -> bool {
+        (self.ox, self.oy) = (x, y);
+        if (self.w, self.h) != (w, h) || self.shot.is_none() {
+            self.shot = None;
+            self.shot = Dib::new(w, h);
+            self.strip = Dib::new(w, STRIP);
+            (self.w, self.h) = (w, h);
+            #[cfg(any(test, feature = "dev"))] if self.hwnd == 0 { self.view = vec![0; (w * h) as usize]; }
+            self.tiles = Tiles::new(w, h);
+        }
+        self.shot.is_some() && self.strip.is_some()
+    }
+    fn reset(&mut self, set: &Settings, motion: bool) {
+        self.sel = Rect::default();
+        self.mode = Mode::Idle;
+        (self.tool, self.cur, self.hover, self.pressed) = (None, None, None, None);
+        (self.pal, self.tip_on, self.caret_on) = (false, false, true);
+        self.items.clear();
+        self.undos.clear();
+        self.redos.clear();
+        (self.picked, self.editing, self.held, self.run) = (None, None, None, None);
+        (self.color, self.thick, self.gauge, self.spin, self.motion) = (set.color, set.thick, None, 0, motion);
+        self.bars_t = 0.0;
+        self.dim = 256 - (set.dim as u32 * 256 / 100);
+        self.last = Chrome::default();
+        self.tiles.on.fill(false);
+        self.full = true;
+    }
+    /// Gets the opening text ready while nothing is happening.
+    pub fn warm(&self) { let p = cursor_pos(); width(HINT, Face::Ui, (14.0 * monitor_at(p.x, p.y).2).round() as i32); }
+    /// Shows the frozen desktop on top of everything.
+    pub fn show(&mut self, set: &Settings) {
+        let mut anim = 1i32;
+        unsafe { SystemParametersInfoW(0x1042, 0, &mut anim as *mut _ as PVOID, 0); }
+        self.reset(set, anim != 0);
+        let p = cursor_pos();
+        self.mouse = (p.x - self.ox, p.y - self.oy);
+        self.open = true;
+        let r = self.views[0].r;
+        (self.views[0].hwnd, self.views[0].dc) = (self.hwnd, self.wdc);
+        unsafe {
+            SetLayeredWindowAttributes(self.hwnd, 0, 0, 2);
+            SetWindowPos(self.hwnd, -1, r.l + self.ox, r.t + self.oy, r.w(), r.h(), 0x40 | 0x10);
+            self.frame(0.0);
+            // Already painted, so Windows need not ask for it again.
+            ValidateRect(self.hwnd, core::ptr::null());
+            // No fade: the picture is already there, so it goes dark on the very next refresh.
+            SetLayeredWindowAttributes(self.hwnd, 0, 255, 2);
+        }
+        self.copy_others();
+    }
+    pub fn hide(&mut self) {
+        if !self.open { return; }
+        self.open = false;
+        self.cur = None;
+        unsafe { ReleaseCapture(); KillTimer(self.hwnd, 2); KillTimer(self.hwnd, 3); KillTimer(self.hwnd, 6); ShowWindow(self.hwnd, 0); }
+        for v in self.views.drain(..) { if v.hwnd != 0 && v.hwnd != self.hwnd { unsafe { DestroyWindow(v.hwnd); } } }
+    }
+
+    fn mon(&self, x: i32, y: i32) -> (Rect, f32) {
+        if self.hwnd == 0 { return (Rect::new(0, 0, self.w, self.h), self.last.s.max(1.0)); }
+        if let Some(v) = self.views.iter().find(|v| v.r.has(x, y)) { return (v.r, v.s); }
+        let (m, _, s) = monitor_at(x + self.ox, y + self.oy);
+        (Rect::new(m.l - self.ox, m.t - self.oy, m.r - self.ox, m.b - self.oy), s)
+    }
+    fn chrome(&self) -> Chrome {
+        let sel = self.sel;
+        let at = if sel.empty() { self.mouse } else { (sel.r - 1, sel.b - 1) };
+        let (m, s) = self.mon(at.0, at.1);
+        let d = |v: f32| (v * s).round() as i32;
+        let mut c = Chrome { s, sel, tool: self.tool, color: self.color, thick: self.thick, undo: !self.undos.is_empty() || self.cur.is_some(), hover: self.hover, ..Default::default() };
+        if sel.empty() {
+            if self.mode == Mode::Idle {
+                let w = width(HINT, Face::Ui, d(14.0)) + d(28.0);
+                c.hint = Some(Rect::wh((m.l + m.r - w) / 2, m.t + d(48.0), w, d(36.0)));
+            }
+            return c;
+        }
+        if let Some(k) = self.gauge {
+            let (m, _) = self.mon(self.mouse.0, self.mouse.1);
+            let px = match k { Tool::Text => note_px(self.thick) as i32, Tool::Marker => self.thick * 4, _ => self.thick };
+            let label = format!("{px} px");
+            // Over the toolbars there is no brush to look at, so the number brings a sample along.
+            let size = if k == Tool::Text { 0 } else { d(px as f32) };
+            let dot = if self.over_ui(self.mouse.0, self.mouse.1) { size.min(d(44.0)) } else { 0 };
+            let w = width(&label, Face::Bold, (13.0 * s) as i32) + d(20.0) + if dot > 0 { dot + d(8.0) } else { 0 };
+            let h = d(28.0).max(dot + d(14.0));
+            let off = d(14.0) + if dot > 0 { d(6.0) } else { (size as f32 * 0.36) as i32 };
+            let r = Rect::wh((self.mouse.0 + off).min(m.r - w - d(4.0)), (self.mouse.1 + off).min(m.b - h - d(4.0)), w, h);
+            c.gauge = Some(Gauge { r, label, dot, color: COLORS[self.color as usize], a: if k == Tool::Marker { 0.7 } else { 1.0 } });
+        }
+        c.brush = self.brush(s);
+        if self.mode.shows_bars() && self.mode != Mode::Drawing {
+            if let Some(i) = self.cur.as_ref().filter(|i| i.kind == Tool::Text) { c.boxes.push(i.frame(s)); }
+            let over = self.note_at().flatten();
+            for i in [self.picked, over.filter(|i| self.picked != Some(*i))].into_iter().flatten() { c.boxes.push(self.items[i].frame(s)); }
+        }
+        let t = format!("{} × {}", sel.w(), sel.h());
+        let (lw, lh) = (each_digit(&t, (13.0 * s) as i32, |_, _| {}) + d(16.0), d(24.0));
+        let (lx, ly) = if sel.t - lh - d(13.0) >= m.t { (sel.l, sel.t - lh - d(13.0)) } else { (sel.l + d(12.0), sel.t + d(12.0)) };
+        c.label = Some((Rect::wh(lx.min(m.r - lw - d(4.0)).max(m.l.min(lx)), ly, lw, lh), t));
+        if self.mode.shows_bars() {
+            let b = place_bars(sel, m, s);
+            c.t = self.bars_t;
+            if c.t > 0.0 { c.bars = Some(b); }
+            if self.pal {
+                let at = buttons(&b, s).into_iter().find(|q| q.0 == Btn::Color).unwrap().1;
+                let (w, h) = (d(198.0), d(100.0));
+                let x = if b.v.r + d(8.0) + w <= m.r - d(8.0) { b.v.r + d(8.0) } else { b.v.l - d(8.0) - w };
+                c.pal = Some(Rect::wh(x, (at.t + at.b - h) / 2, w, h).shift(0, 0));
+                if let Some(p) = &mut c.pal { let k = (p.b - (m.b - d(8.0))).max(0); *p = p.shift(0, -k); }
+            }
+            if let (true, Some(h), false) = (self.tip_on, self.hover, self.mode == Mode::Drawing) {
+                if let (Some((name, key)), Some(r)) = (tip(h), buttons(&b, s).into_iter().find(|q| q.0 == h).map(|q| q.1)) {
+                    let f = (13.0 * s) as i32;
+                    let w = width(name, Face::Ui, f) + d(18.0) + if key.is_empty() { 0 } else { d(10.0) + width(key, Face::Ui, f) };
+                    let th = d(26.0);
+                    let q = if r.l >= b.v.l && r.r <= b.v.r && r.t >= b.v.t && r.b <= b.v.b {
+                        let x = if b.v.r + d(8.0) + w <= m.r - d(4.0) { b.v.r + d(8.0) } else { b.v.l - d(8.0) - w };
+                        Rect::wh(x, (r.t + r.b - th) / 2, w, th)
+                    } else {
+                        let y = if b.h.b + d(8.0) + th <= m.b - d(4.0) { b.h.b + d(8.0) } else { b.h.t - d(8.0) - th };
+                        let q = Rect::wh(((r.l + r.r - w) / 2).min(m.r - w - d(4.0)).max(m.l + d(4.0)), y, w, th);
+                        // Steps aside for the tools when both share a corner.
+                        if q.and(&b.v.grow(d(6.0))).empty() { q } else { Rect::wh(b.v.l - d(8.0) - w, y, w, th) }
+                    };
+                    if !(self.pal && h == Btn::Color) { c.tip = Some((q, h)); }
+                }
+            }
+        }
+        if let (true, Some(i)) = (self.caret_on, self.cur.as_ref().filter(|i| i.kind == Tool::Text)) {
+            let lines = i.text.split('\n').count() as i32;
+            let lh = text("Ag", Face::Note, i.fpx).h;
+            let x = i.pts[0].0 as i32 + width(i.text.rsplit('\n').next().unwrap(), Face::Note, i.fpx);
+            c.caret = Some((Rect::wh(x + 1, i.pts[0].1 as i32 + (lines - 1) * lh + lh / 8, d(2.0).max(2), lh * 3 / 4), i.color));
+        }
+        c
+    }
+
+    fn mark(&mut self, i: &Item) {
+        if i.kind == Tool::Text {
+            let m = text(&i.text, Face::Note, i.fpx);
+            self.tiles.rect(&Rect::wh(i.pts[0].0 as i32, i.pts[0].1 as i32, m.w, m.h));
+        } else { for s in &i.segs { self.tiles.seg(s, i.rad()); } }
+    }
+    fn mark_cur(&mut self) { if let Some(i) = self.cur.take() { self.mark(&i); self.cur = Some(i); } }
+
+    /// Advances motion, then recomposes and presents whatever changed. True while still moving.
+    pub fn frame(&mut self, dt: f32) -> bool {
+        if !self.open { return false; }
+        let mut busy = false;
+        let want = !self.sel.empty() && self.mode.shows_bars();
+        if !want { self.bars_t = 0.0; }
+        else if self.bars_t < 1.0 { self.bars_t = if self.motion { (self.bars_t + dt.max(0.001) / 0.14).min(1.0) } else { 1.0 }; busy = true; }
+        let mut c = self.chrome();
+        // What follows the pointer changes on every move, so it is compared apart from the rest:
+        // otherwise each move would repaint the toolbars too.
+        let near = (c.brush.take(), c.gauge.take());
+        let was = (self.last.brush.take(), self.last.gauge.take());
+        if near != was { for (b, g) in [&near, &was] { for r in b.iter().map(|b| b.r).chain(g.iter().map(|g| g.r.grow(2))) { self.tiles.rect(&r); } } }
+        if c != self.last {
+            self.tiles.swap(self.last.sel, c.sel);
+            self.last.frame_damage(&c, &mut self.tiles);
+            self.last.damage(&mut self.tiles);
+            c.damage(&mut self.tiles);
+            self.last = c;
+        }
+        (self.last.brush, self.last.gauge) = near;
+        // Tools can change from the keyboard, without the mouse move that normally updates the pointer.
+        let p = self.cursor();
+        if p != self.pointer { self.pointer = p; if self.hwnd != 0 { set_pointer(p); } }
+        let mut runs = self.tiles.take();
+        if core::mem::take(&mut self.full) { runs = vec![Rect::new(0, 0, self.w, self.h)]; busy = true; }
+        for r in &runs { self.compose(*r); }
+        busy || !runs.is_empty()
+    }
+    /// Draws part of the overlay and puts it on screen, a strip at a time.
+    pub fn compose(&mut self, r: Rect) {
+        let whole = r.and(&Rect::new(0, 0, self.w, self.h));
+        // Without a window, as in tests, the picture is one piece.
+        for i in 0..if self.hwnd == 0 { 1 } else { self.views.len() } {
+            let (r, to) = match self.views.get(i) { Some(v) if self.hwnd != 0 => { if !v.ready { continue; } (whole.and(&v.r), (v.dc, v.r.l, v.r.t)) } _ => (whole, (0, 0, 0)) };
+            if r.empty() { continue; }
+            let mut y = r.t;
+            while y < r.b { let b = (y + STRIP).min(r.b); self.compose_strip(Rect::new(r.l, y, r.r, b), to); y = b; }
+        }
+    }
+    fn compose_strip(&mut self, r: Rect, (wdc, ox, oy): (H, i32, i32)) {
+        let (Some(shot), Some(strip)) = (&self.shot, &mut self.strip) else { return };
+        let (dc, src, dst, w, dim) = (strip.dc, shot.px(), strip.px_mut(), self.w, self.dim);
+        let s = self.sel.and(&r);
+        for y in r.t..r.b {
+            let (from, to) = (&src[(y * w) as usize..][..w as usize], &mut dst[((y - r.t) * w) as usize..][..w as usize]);
+            let mut dark = |a: i32, b: i32| if b > a { darken(&mut to[a as usize..b as usize], &from[a as usize..b as usize], dim) };
+            if s.empty() || y < s.t || y >= s.b { dark(r.l, r.r); continue; }
+            dark(r.l, s.l);
+            dark(s.r, r.r);
+            to[s.l as usize..s.r as usize].copy_from_slice(&from[s.l as usize..s.r as usize]);
+        }
+        let mut c = Canvas { px: dst, w, top: r.t, clip: r, alpha: 1.0 };
+        if !s.empty() {
+            c.clip = s;
+            for i in self.items.iter().chain(&self.cur) { i.paint(&mut c, &mut self.scratch); }
+        }
+        c.clip = r;
+        self.last.paint(&mut c, &mut self.scratch);
+        // Flushed, because the next strip reuses the same pixels.
+        if wdc != 0 { unsafe { BitBlt(wdc, r.l - ox, r.t - oy, r.w(), r.h(), dc, r.l, 0, SRCCOPY); GdiFlush(); } }
+        #[cfg(any(test, feature = "dev"))]
+        if self.hwnd == 0 { for y in r.t..r.b { self.view[(y * w + r.l) as usize..(y * w + r.r) as usize].copy_from_slice(&c.px[((y - r.t) * w + r.l) as usize..((y - r.t) * w + r.r) as usize]); } }
+    }
+
+    /// The finished picture: the selection with its marks, without any interface.
+    pub fn crop(&mut self) -> Image {
+        self.commit();
+        settle();
+        let r = self.sel;
+        let Some(shot) = &self.shot else { return Image::default() };
+        let mut px = Vec::with_capacity((r.w() * r.h()) as usize);
+        for y in r.t..r.b { px.extend_from_slice(&shot.px()[(y * self.w + r.l) as usize..(y * self.w + r.r) as usize]); }
+        let mut c = Canvas::new(&mut px, r.w(), r.h());
+        for i in &self.items { i.shifted(-r.l as f32, -r.t as f32).paint(&mut c, &mut self.scratch); }
+        for p in &mut px { *p |= 0xFF000000; }
+        Image { w: r.w(), h: r.h(), px }
+    }
+    /// Where the selection sits on the desktop.
+    pub fn sel_on_screen(&self) -> Rect { self.sel.shift(self.ox, self.oy) }
+    pub fn has_sel(&self) -> bool { !self.sel.empty() }
+
+    // ------------------------------------------------------------ input
+
+    fn hit(&self, x: i32, y: i32) -> Option<Btn> {
+        if let Some(p) = &self.last.pal { if p.has(x, y) { return palette(p, self.last.s).into_iter().find(|q| q.1.has(x, y)).map(|q| q.0); } }
+        buttons(self.last.bars.as_ref()?, self.last.s).into_iter().find(|q| q.1.has(x, y)).map(|q| q.0)
+    }
+    fn over_ui(&self, x: i32, y: i32) -> bool {
+        self.last.pal.is_some_and(|p| p.has(x, y)) || self.last.bars.is_some_and(|b| b.v.has(x, y) || b.h.has(x, y))
+    }
+    /// Which edges are under the pointer: 1 left, 2 top, 4 right, 8 bottom.
+    fn edges(&self, x: i32, y: i32) -> u8 {
+        let r = self.sel;
+        let k = ((if self.tool.is_some() { 5.0 } else { 9.0 }) * self.last.s.max(1.0)) as i32;
+        if r.empty() || !r.grow(k).has(x, y) { return 0; }
+        let (kx, ky) = (k.min(r.w() / 4), k.min(r.h() / 4));
+        (if x < r.l + kx { 1 } else if x >= r.r - kx { 4 } else { 0 }) | (if y < r.t + ky { 2 } else if y >= r.b - ky { 8 } else { 0 })
+    }
+    /// True while the brush replaces the pointer.
+    fn brushing(&self) -> bool {
+        let (x, y) = self.mouse;
+        !self.busy && (self.mode == Mode::Drawing || self.mode == Mode::Idle && self.tool.is_some() && self.sel.has(x, y) && !self.over_ui(x, y) && self.edges(x, y) == 0 && self.note_at().is_none())
+    }
+    /// The note under the pointer that a press would pick up: `Some(None)` is the one being typed.
+    /// Drawing tools go straight over notes instead.
+    fn note_at(&self) -> Option<Option<usize>> {
+        let (x, y) = self.mouse;
+        if self.mode != Mode::Idle || !matches!(self.tool, None | Some(Tool::Text)) || !self.sel.has(x, y) || self.over_ui(x, y) || self.edges(x, y) != 0 { return None; }
+        let hit = |i: &Item| i.kind == Tool::Text && i.touches(x, y, self.last.s);
+        if self.cur.as_ref().is_some_and(hit) { return Some(None); }
+        self.items.iter().rposition(hit).map(Some)
+    }
+    fn brush(&self, s: f32) -> Option<Brush> {
+        let (x, y) = self.mouse;
+        if !self.brushing() && (self.gauge.is_none() || self.over_ui(x, y)) { return None; }
+        let (thick, drawing) = (self.thick as f32 * s, self.mode == Mode::Drawing);
+        // While scrolling over a finished mark, the brush takes on that mark's color.
+        let color = if self.gauge.is_some() && !drawing { self.under().map(|i| self.items[i].color) } else { None }.unwrap_or(COLORS[self.color as usize]);
+        let kind = self.gauge.or(self.tool)?;
+        let around = |d: f32| { let k = (d / 2.0 + 12.0 * s) as i32 + 2; Rect::new(x - k, y - k, x + k + 1, y + k + 1) };
+        if kind == Tool::Text {
+            if !self.brushing() { return None; }
+            let d = note_px(self.thick) * s;
+            return Some(Brush { r: around(d), d, color, a: 1.0, note: true });
+        }
+        let d = if kind == Tool::Marker { thick * 4.0 } else { thick };
+        // See-through once it is big enough to hide what it points at; empty while a mark follows it.
+        let a = if drawing { 0.0 } else if kind == Tool::Marker { 0.42 } else if d <= 8.0 * s { 1.0 } else { 0.55 };
+        Some(Brush { r: around(d), d, color, a, note: false })
+    }
+    /// While a menu or dialog is up, the ordinary pointer is needed everywhere.
+    pub fn set_busy(&mut self, on: bool) { self.busy = on; self.pointer = 32512; }
+    /// Which system pointer to show; 0 hides it.
+    pub fn cursor(&self) -> usize {
+        let (x, y) = self.mouse;
+        if self.busy { return 32512; }
+        if self.brushing() { return 0; }
+        let size = |e: u8| match e { 1 | 4 => 32644, 2 | 8 => 32645, 3 | 12 => 32642, _ => 32643 };
+        match self.mode {
+            Mode::Moving(..) | Mode::Carrying(..) => 32646,
+            Mode::Resizing(e, ..) => size(e),
+            Mode::Selecting(..) | Mode::Drawing => 32515,
+            Mode::Idle if self.over_ui(x, y) => if self.hit(x, y).is_some() { 32649 } else { 32512 },
+            Mode::Idle if self.note_at().is_some() => 32646,
+            Mode::Idle => match self.edges(x, y) {
+                0 if self.sel.has(x, y) => match self.tool { None => 32646, Some(Tool::Text) => 32513, _ => 32515 },
+                0 => if self.items.is_empty() { 32515 } else { 32512 },
+                e => size(e),
+            },
+        }
+    }
+    pub fn down(&mut self, x: i32, y: i32) {
+        self.mouse = (x, y);
+        self.run = None;
+        if self.over_ui(x, y) {
+            self.pressed = self.hit(x, y);
+            if self.pressed == Some(Btn::Thick) { unsafe { if self.hwnd != 0 { SetCapture(self.hwnd); } } self.slide(x); }
+            return;
+        }
+        self.gauge = None;
+        self.pal = false;
+        unsafe { if self.hwnd != 0 { SetCapture(self.hwnd); } }
+        let mut note = self.note_at();
+        if note == Some(None) { self.held = self.cur.clone().map(|i| (None, i)); self.mode = Mode::Carrying(x, y, false); return; }
+        let finished = self.typing() && self.cur.as_ref().is_some_and(|i| !i.text.trim().is_empty());
+        self.commit();
+        if note.is_some() { note = self.note_at(); }
+        if let Some(Some(i)) = note {
+            (self.picked, self.held, self.mode) = (Some(i), Some((Some(i), self.items[i].clone())), Mode::Carrying(x, y, false));
+            return;
+        }
+        let e = self.edges(x, y);
+        if e != 0 { self.mode = Mode::Resizing(e, x, y, self.sel); }
+        else if self.sel.has(x, y) {
+            // Clicking away finishes a note and leaves its box up, ready to drag.
+            if finished { return; }
+            self.picked = None;
+            let Some(t) = self.tool else { self.mode = Mode::Moving(x, y, self.sel); return };
+            let s = self.last.s;
+            let p = if t == Tool::Text { (x as f32, y as f32 - (note_px(self.thick) * s * 0.7).round()) } else { (x as f32 + 0.5, y as f32 + 0.5) };
+            self.cur = Some(Item::new(t, COLORS[self.color as usize], self.thick, s, p));
+            if t == Tool::Text { self.blink(); } else { self.mode = Mode::Drawing; self.mark_cur(); }
+        } else if self.items.is_empty() {
+            self.sel = Rect::default();
+            self.mode = Mode::Selecting(x, y);
+        }
+    }
+    pub fn moved(&mut self, x: i32, y: i32) {
+        self.mouse = (x, y);
+        if self.pressed == Some(Btn::Thick) { self.slide(x); return; }
+        let all = Rect::new(0, 0, self.w, self.h);
+        match self.mode {
+            Mode::Selecting(ax, ay) => {
+                if (x - ax).abs().max((y - ay).abs()) < 3 && self.sel.empty() { return; }
+                self.sel = Rect::new(ax.min(x), ay.min(y), ax.max(x) + 1, ay.max(y) + 1).and(&all);
+            }
+            Mode::Moving(ax, ay, r) => {
+                let (dx, dy) = ((x - ax).clamp(-r.l, self.w - r.r), (y - ay).clamp(-r.t, self.h - r.b));
+                self.sel = r.shift(dx, dy);
+            }
+            Mode::Resizing(e, ax, ay, r) => {
+                let (dx, dy) = (x - ax, y - ay);
+                let side = |lo: i32, hi: i32, d: i32, a: bool, b: bool| {
+                    let (p, q) = (if a { lo + d } else { lo }, if b { hi + d } else { hi });
+                    if p == q { (p, q + 1) } else { (p.min(q), p.max(q)) }
+                };
+                let (l, rr) = side(r.l, r.r, dx, e & 1 != 0, e & 4 != 0);
+                let (t, b) = side(r.t, r.b, dy, e & 2 != 0, e & 8 != 0);
+                let n = Rect::new(l, t, rr, b).and(&all);
+                if !n.empty() { self.sel = n; }
+            }
+            Mode::Drawing => {
+                let Some(mut i) = self.cur.take() else { return };
+                let p = (x as f32 + 0.5, y as f32 + 0.5);
+                if matches!(i.kind, Tool::Pen | Tool::Marker) {
+                    let rad = i.rad();
+                    for s in i.extend(p) { self.tiles.seg(&s, rad); }
+                } else {
+                    self.mark(&i);
+                    i.stretch(p, self.hwnd != 0 && key_down(0x10));
+                    self.mark(&i);
+                }
+                self.cur = Some(i);
+            }
+            Mode::Carrying(ax, ay, gone) => {
+                let (dx, dy) = (x - ax, y - ay);
+                if !gone && dx.abs().max(dy.abs()) < 3 { return; }
+                self.mode = Mode::Carrying(ax, ay, true);
+                let Some((at, from)) = &self.held else { return };
+                let (at, f, r, k) = (*at, from.frame(self.last.s), self.sel, (24.0 * self.last.s) as i32);
+                // Always leaves enough inside the picture to grab again.
+                let inside = |v: i32, lo: i32, hi: i32| v.min(hi).max(lo.min(hi));
+                let to = (from.pts[0].0 + (inside(f.l + dx, r.l - f.w() + k, r.r - k) - f.l) as f32, from.pts[0].1 + (inside(f.t + dy, r.t - f.h() + k, r.b - k) - f.t) as f32);
+                match at {
+                    None => { self.mark_cur(); if let Some(i) = &mut self.cur { i.pts[0] = to; } self.mark_cur(); }
+                    Some(n) => { let mut i = self.items[n].clone(); self.mark(&i); i.pts[0] = to; self.mark(&i); self.items[n] = i; }
+                }
+            }
+            Mode::Idle => {
+                let h = if self.over_ui(x, y) { self.hit(x, y) } else { None };
+                if h != self.hover {
+                    self.hover = h;
+                    unsafe {
+                        KillTimer(self.hwnd, 2);
+                        if h.is_none() { self.tip_on = false; } else if !self.tip_on && self.hwnd != 0 { SetTimer(self.hwnd, 2, 380, 0); }
+                    }
+                }
+            }
+        }
+    }
+    pub fn up(&mut self, x: i32, y: i32) -> Fx {
+        self.moved(x, y);
+        let was = core::mem::replace(&mut self.mode, Mode::Idle);
+        unsafe { ReleaseCapture(); }
+        if let Some(b) = self.pressed.take() { return if self.hit(x, y) == Some(b) { self.act(b) } else { Fx::None }; }
+        if was == Mode::Drawing { self.commit(); }
+        if let (Mode::Carrying(_, _, moved), Some((Some(i), from))) = (was, self.held.take()) {
+            // A drag moves the note; a plain click opens it for typing.
+            if moved { self.did(Op::Swap(i, from)); } else { self.edit(i); }
+        }
+        Fx::None
+    }
+    fn act(&mut self, b: Btn) -> Fx {
+        match b {
+            Btn::Tool(t) => { self.commit(); self.tool = if self.tool == Some(t) { None } else { Some(t) }; (self.pal, self.picked, self.gauge) = (false, None, None); }
+            Btn::Color => self.pal = !self.pal,
+            Btn::Swatch(i) => {
+                (self.color, self.pal) = (i, false);
+                let col = COLORS[i as usize];
+                if let Some(c) = &mut self.cur { c.color = col; self.mark_cur(); } else if let Some(n) = self.picked { self.alter(n, false, |i| i.color = col); }
+            }
+            Btn::Thick => {}
+            Btn::Undo => self.undo(),
+            Btn::Pin => return Fx::Pin, Btn::Search => return Fx::Search, Btn::Print => return Fx::Print,
+            Btn::Copy => return Fx::Copy, Btn::Save => return Fx::Save, Btn::Close => return Fx::Close,
+        }
+        Fx::None
+    }
+    /// Sets the thickness for new marks, and for the one being made.
+    fn set_thick(&mut self, v: i32) {
+        self.thick = v;
+        if self.cur.is_some() { self.mark_cur(); self.cur.as_mut().unwrap().resize(v, self.last.s); self.mark_cur(); }
+        else if let Some(i) = self.picked { let s = self.last.s; self.alter(i, true, |m| m.resize(v, s)); }
+    }
+    /// Changes a finished mark. With `join`, a run of changes counts as one step to undo.
+    fn alter(&mut self, i: usize, join: bool, f: impl FnOnce(&mut Item)) {
+        let old = self.items[i].clone();
+        let mut new = old.clone();
+        f(&mut new);
+        self.mark(&old);
+        self.mark(&new);
+        self.items[i] = new;
+        if !join || self.run != Some(i) { self.did(Op::Swap(i, old)); }
+        self.run = if join { Some(i) } else { None };
+    }
+    /// Opens a finished note for typing.
+    fn edit(&mut self, i: usize) {
+        let m = self.items.remove(i);
+        self.thick = m.thick;
+        if let Some(c) = COLORS.iter().position(|c| *c == m.color) { self.color = c as u8; }
+        self.picked = None;
+        self.editing = Some((i, m.clone()));
+        self.cur = Some(m);
+        self.blink();
+    }
+    fn slide(&mut self, x: i32) {
+        let (Some(p), s) = (self.last.pal, self.last.s) else { return };
+        let (x0, x1) = track(&palette(&p, s)[7].1, s);
+        // Half of the track covers the first quarter of the range, where small steps matter most.
+        let t = ((x as f32 - x0) / (x1 - x0)).clamp(0.0, 1.0);
+        self.gauge = None;
+        self.set_thick(1 + (t * t * (THICKEST - 1) as f32).round() as i32);
+    }
+    /// The finished mark under the pointer, topmost first.
+    fn under(&self) -> Option<usize> {
+        let (x, y) = self.mouse;
+        if self.over_ui(x, y) { return None; }
+        self.items.iter().rposition(|i| i.touches(x, y, self.last.s))
+    }
+    /// Scrolling changes the mark being drawn, or the one under the pointer, or else the next one.
+    pub fn wheel(&mut self, delta: i32) {
+        if self.sel.empty() || !matches!(self.mode, Mode::Idle | Mode::Drawing) || self.pressed.is_some() { return; }
+        self.spin += delta;
+        let n = self.spin / 120;
+        if n == 0 { return; }
+        self.spin %= 120;
+        let at = if self.cur.is_some() { None } else { self.under().or(self.picked) };
+        let mut v = at.map_or(self.thick, |i| self.items[i].thick);
+        // Finer steps while thin.
+        for _ in 0..n.abs() { let k = match v + n.signum().min(0) { ..=9 => 1, 10..=29 => 2, 30..=59 => 3, _ => 5 }; v = (v + k * n.signum()).clamp(1, THICKEST); }
+        self.gauge = Some(self.cur.as_ref().or(at.map(|i| &self.items[i])).map(|i| i.kind).or(self.tool).unwrap_or(Tool::Pen));
+        if let Some(i) = at { self.thick = v; let s = self.last.s; self.alter(i, true, |m| m.resize(v, s)); } else { self.set_thick(v); }
+        unsafe { if self.hwnd != 0 { SetTimer(self.hwnd, 6, 900, 0); } }
+    }
+    /// Finishes the mark being made.
+    fn commit(&mut self) {
+        let Some(i) = self.cur.take() else { return };
+        self.mark(&i);
+        unsafe { KillTimer(self.hwnd, 3); }
+        if let Some((at, old)) = self.editing.take() {
+            if i.text.trim().is_empty() { self.did(Op::Put(at, old)); return; }
+            let same = i.text == old.text && i.thick == old.thick && i.color == old.color && i.pts == old.pts;
+            self.items.insert(at, i);
+            self.picked = Some(at);
+            if !same { self.did(Op::Swap(at, old)); }
+            return;
+        }
+        let keep = match i.kind { Tool::Text => !i.text.trim().is_empty(), Tool::Pen | Tool::Marker => true, _ => i.pts.len() > 1 };
+        if keep {
+            let n = self.items.len();
+            if i.kind == Tool::Text { self.picked = Some(n); }
+            self.items.push(i);
+            self.did(Op::Cut(n));
+        }
+    }
+    fn undo(&mut self) {
+        (self.picked, self.run) = (None, None);
+        if self.cur.is_some() {
+            self.mark_cur();
+            self.cur = None;
+            if let Some((at, old)) = self.editing.take() { self.mark(&old); self.items.insert(at, old); }
+            return;
+        }
+        if let Some(o) = self.undos.pop() { let back = self.apply(o); self.redos.push(back); }
+    }
+    fn redo(&mut self) {
+        if self.cur.is_some() { return; }
+        (self.picked, self.run) = (None, None);
+        if let Some(o) = self.redos.pop() { let back = self.apply(o); self.undos.push(back); }
+    }
+    /// Records how to reverse what just happened.
+    fn did(&mut self, reverse: Op) { self.undos.push(reverse); self.redos.clear(); }
+    /// Carries out a step and returns its opposite.
+    fn apply(&mut self, o: Op) -> Op {
+        match o {
+            Op::Put(n, i) => { self.mark(&i); self.items.insert(n, i); Op::Cut(n) }
+            Op::Cut(n) => { let i = self.items.remove(n); self.mark(&i); Op::Put(n, i) }
+            Op::Swap(n, i) => { self.mark(&i); let old = core::mem::replace(&mut self.items[n], i); self.mark(&old); Op::Swap(n, old) }
+        }
+    }
+    fn blink(&mut self) { self.caret_on = true; unsafe { if self.hwnd != 0 { SetTimer(self.hwnd, 3, 530, 0); } } }
+    pub fn timer(&mut self, id: usize) {
+        if id == 2 { unsafe { KillTimer(self.hwnd, 2); } self.tip_on = self.hover.is_some(); }
+        if id == 3 { self.caret_on = !self.caret_on; }
+        if id == 6 { unsafe { KillTimer(self.hwnd, 6); } (self.gauge, self.run) = (None, None); }
+    }
+    fn typing(&self) -> bool { self.cur.as_ref().is_some_and(|i| i.kind == Tool::Text) }
+    pub fn char(&mut self, c: u32) {
+        if !self.typing() { return; }
+        self.mark_cur();
+        let i = self.cur.as_mut().unwrap();
+        match c { 8 => { i.text.pop(); } 13 => i.text.push('\n'), c if c >= 32 && c != 127 => i.text.extend(char::from_u32(c)), _ => {} }
+        self.mark_cur();
+        self.blink();
+    }
+    pub fn key(&mut self, vk: u32, ctrl: bool, shift: bool) -> Fx {
+        let has = self.has_sel();
+        if vk == 0x1B {
+            if self.typing() { self.undo(); return Fx::None; }
+            if self.pal { self.pal = false; return Fx::None; }
+            if self.picked.take().is_some() { return Fx::None; }
+            return Fx::Close;
+        }
+        if ctrl {
+            match vk {
+                0x43 if has => return Fx::Copy, 0x53 if has => return Fx::Save, 0x50 if has => return Fx::Print, 0x54 if has => return Fx::Pin,
+                0x5A if shift => self.redo(), 0x5A => self.undo(), 0x59 => self.redo(),
+                0x41 => self.whole_screen(), _ => {}
+            }
+            if !(0x25..=0x28).contains(&vk) { return Fx::None; }
+        }
+        if self.typing() || self.mode != Mode::Idle { return Fx::None; }
+        match vk {
+            0x0D => { if has { return Fx::Copy; } self.whole_screen(); }
+            0x25..=0x28 if has => {
+                let n = if ctrl { 10 } else { 1 };
+                let (dx, dy) = [(-n, 0), (0, -n), (n, 0), (0, n)][(vk - 0x25) as usize];
+                let r = self.sel;
+                if let Some(i) = self.picked { self.alter(i, true, |m| { m.pts[0].0 += dx as f32; m.pts[0].1 += dy as f32; }); return Fx::None; }
+                if shift { self.sel = Rect::new(r.l, r.t, (r.r + dx).clamp(r.l + 1, self.w), (r.b + dy).clamp(r.t + 1, self.h)); }
+                else { self.sel = r.shift(dx.clamp(-r.l, self.w - r.r), dy.clamp(-r.t, self.h - r.b)); }
+            }
+            0x08 | 0x2E if self.picked.is_some() => {
+                let i = self.picked.take().unwrap();
+                let back = self.apply(Op::Cut(i));
+                self.did(back);
+            }
+            _ if has => {
+                let t = match vk { 0x50 => Tool::Pen, 0x4C => Tool::Line, 0x41 => Tool::Arrow, 0x52 => Tool::Box, 0x4D => Tool::Marker, 0x54 => Tool::Text, _ => return Fx::None };
+                self.act(Btn::Tool(t));
+            }
+            _ => {}
+        }
+        Fx::None
+    }
+    fn whole_screen(&mut self) { if self.items.is_empty() { self.sel = self.mon(self.mouse.0, self.mouse.1).0; } }
+}
+
+#[inline(always)]
+/// Waits for the other thread to finish with the picture. Nearly always done long before.
+fn settle() { while COPYING.load(Ordering::Acquire) { unsafe { Sleep(1); } } }
+/// Copies one screen into its place in the picture.
+fn copy_screen(dc: H, r: Rect, ox: i32, oy: i32) -> bool {
+    unsafe {
+        let s = GetDC(0);
+        let ok = BitBlt(dc, r.l, r.t, r.w(), r.h(), s, r.l + ox, r.t + oy, SRCCOPY);
+        GdiFlush();
+        ReleaseDC(0, s);
+        ok != 0
+    }
+}
+fn darken_body(d: &mut [u32], s: &[u32], k: u32) {
+    for (d, s) in d.iter_mut().zip(s) {
+        *d = 0xFF000000 | ((s & 0xFF00FF) * k >> 8 & 0xFF00FF) | ((s >> 8 & 0xFF) * k & 0xFF00);
+    }
+}
+#[target_feature(enable = "avx2")]
+unsafe fn darken_avx2(d: &mut [u32], s: &[u32], k: u32) { darken_body(d, s, k) }
+fn darken(d: &mut [u32], s: &[u32], k: u32) {
+    if unsafe { IsProcessorFeaturePresent(40) } != 0 { unsafe { darken_avx2(d, s, k) } } else { darken_body(d, s, k) }
+}
+
+#[cfg(any(test, feature = "dev"))]
+pub mod probe {
+    //! Drives a windowless overlay over a made-up desktop, for tests, pictures and timings.
+    use super::*;
+    pub fn overlay(w: i32, h: i32, s: f32) -> Overlay {
+        let mut o = Overlay::new(0);
+        o.alloc(0, 0, w, h);
+        let px = o.shot.as_mut().unwrap().px_mut();
+        px.fill(0xFFE9ECF1);
+        let mut c = Canvas::new(px, w, h);
+        c.rrect(0.0, 0.0, w as f32, h as f32 * 0.55, 0.0, 0x202328, 1.0);
+        for i in 0..14 {
+            let y = 40.0 + i as f32 * 52.0;
+            c.rrect(60.0, y, 240.0 + (i * 97 % 400) as f32, 14.0, 4.0, [0x5B8DEF, 0xE0A458, 0x9AA5B1, 0x57B894][i % 4], 1.0);
+            c.rrect(w as f32 * 0.55, y, 300.0 + (i * 53 % 200) as f32, 30.0, 6.0, [0x343A43, 0x4A5160, 0xC4CCD8][i % 3], 1.0);
+        }
+        o.last.s = s;
+        o.reset(&Settings { color: 0, thick: 4, ..Default::default() }, false);
+        o.last.s = s;
+        o.open = true;
+        o
+    }
+    pub fn drag(o: &mut Overlay, a: (i32, i32), b: (i32, i32), n: i32) {
+        o.down(a.0, a.1);
+        for i in 1..=n { o.moved(a.0 + (b.0 - a.0) * i / n, a.1 + (b.1 - a.1) * i / n); o.frame(0.006); }
+        o.up(b.0, b.1);
+        o.frame(1.0);
+    }
+    pub fn tool(o: &mut Overlay, t: Tool, color: u8, thick: i32) { o.color = color; o.thick = thick; o.tool = Some(t); }
+    pub fn hover(o: &mut Overlay, b: Btn) {
+        o.frame(1.0);
+        let r = buttons(o.last.bars.as_ref().unwrap(), o.last.s).into_iter().find(|q| q.0 == b).unwrap().1;
+        o.moved(r.l + 9, r.t + 9);
+        o.tip_on = true;
+        o.frame(1.0);
+    }
+    pub fn click(o: &mut Overlay, b: Btn) -> Fx { hover(o, b); let (x, y) = o.mouse; o.down(x, y); let f = o.up(x, y); o.frame(1.0); f }
+    pub fn picture(o: &Overlay) -> Image { Image { w: o.w, h: o.h, px: o.view.clone() } }
+    /// Repaints everything from scratch, to compare with the incremental result.
+    pub fn full_repaint(o: &mut Overlay) -> Image { o.compose(Rect::new(0, 0, o.w, o.h)); picture(o) }
+    pub fn sel(o: &Overlay) -> Rect { o.sel }
+    pub fn marks(o: &Overlay) -> usize { o.items.len() }
+    pub fn thickness(o: &Overlay) -> Vec<i32> { o.items.iter().map(|i| i.thick).collect() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{probe::*, *};
+
+    #[test]
+    fn partial_repaints_match_a_full_repaint() {
+        for s in [1.0, 1.5] {
+            let mut o = overlay(1280, 800, s);
+            o.frame(1.0);
+            drag(&mut o, (300, 200), (900, 600), 23);
+            let check = |o: &mut Overlay, what: &str| { let a = picture(o); assert!(a.px == full_repaint(o).px, "{what} left stale pixels at scale {s}"); };
+            check(&mut o, "selecting");
+            for (i, t) in TOOLS[..5].iter().enumerate() { tool(&mut o, *t, i as u8, [2, 4, 6, 10, 4][i]); drag(&mut o, (340 + i as i32 * 30, 240), (800, 300 + i as i32 * 60), 9); check(&mut o, "drawing"); }
+            // Thicker, thinner, on finished marks and while one is being drawn.
+            o.moved(800, 420); for _ in 0..9 { o.wheel(120); o.frame(0.01); } check(&mut o, "scrolling thicker");
+            for _ in 0..12 { o.wheel(-120); o.frame(0.01); } check(&mut o, "scrolling thinner");
+            tool(&mut o, Tool::Arrow, 1, 4);
+            o.down(350, 560); for i in 0..20 { o.moved(350 + i * 20, 560 - i * 9); o.wheel(if i < 14 { 120 } else { -120 }); o.frame(0.01); } o.up(730, 389); o.frame(1.0);
+            check(&mut o, "scrolling an arrow while drawing it");
+            o.timer(6); o.frame(0.01); check(&mut o, "hiding the gauge");
+            for (t, z) in [(Tool::Pen, 1), (Tool::Box, 20), (Tool::Marker, 9), (Tool::Text, 7)] {
+                tool(&mut o, t, 3, z);
+                for i in 0..6 { o.moved(500 + i * 23, 300 + i * 17); o.frame(0.01); assert_eq!(o.cursor(), 0); }
+                check(&mut o, "hovering with a brush");
+                o.wheel(120); o.frame(0.01); check(&mut o, "scrolling the brush"); o.timer(6);
+            }
+            tool(&mut o, Tool::Text, 5, 6);
+            drag(&mut o, (400, 480), (400, 480), 1);
+            for c in "Look here\rtwice".chars() { o.char(c as u32); o.frame(0.01); }
+            check(&mut o, "typing");
+            hover(&mut o, Btn::Save); check(&mut o, "tooltip");
+            click(&mut o, Btn::Color); check(&mut o, "palette");
+            hover(&mut o, Btn::Undo); { let p = palette(&o.last.pal.unwrap(), s)[7].1; drag(&mut o, (p.l + 20, p.t + 9), (p.r - 50, p.t + 9), 7); } check(&mut o, "thickness slider");
+            o.key(0x5A, true, false); o.key(0x5A, true, false); o.frame(0.01); check(&mut o, "undo");
+            o.tool = None; o.pal = false;
+            drag(&mut o, (600, 420), (420, 330), 17); check(&mut o, "moving");
+            let r = sel(&o);
+            drag(&mut o, (r.r, r.b), (r.l - 90, r.t - 60), 31); check(&mut o, "resizing through itself");
+        }
+    }
+    #[test]
+    fn selection_is_exact_in_every_direction() {
+        for (a, b) in [((100, 100), (398, 379)), ((398, 379), (100, 100)), ((100, 379), (398, 100))] {
+            let mut o = overlay(800, 600, 1.0);
+            drag(&mut o, a, b, 5);
+            assert_eq!(sel(&o), Rect::new(100, 100, 399, 380));
+        }
+    }
+    #[test]
+    fn a_click_does_not_select() {
+        let mut o = overlay(800, 600, 1.0);
+        drag(&mut o, (100, 100), (101, 101), 2);
+        assert!(!o.has_sel());
+    }
+    #[test]
+    fn toolbars_stay_on_screen_and_apart() {
+        for s in [1.0, 1.25, 1.5, 2.0] {
+            let m = Rect::new(-2560, 0, 0, 1440);
+            for x in (0..2560).step_by(160) { for y in (0..1440).step_by(120) { for (w, h) in [(1, 1), (60, 60), (298, 279), (1400, 900), (2560, 1440)] {
+                let sel = Rect::wh(m.l + x, m.t + y, w, h).and(&m);
+                let b = place_bars(sel, m, s);
+                assert!(m.covers(&b.v) && m.covers(&b.h), "off screen: {sel:?} {b:?} at {s}");
+                assert!(b.v.and(&b.h).empty(), "overlap: {sel:?} {b:?} at {s}");
+            } } }
+        }
+    }
+    #[test]
+    fn the_copy_has_marks_but_no_interface() {
+        let mut o = overlay(800, 600, 1.0);
+        drag(&mut o, (100, 100), (400, 300), 4);
+        let plain = o.crop();
+        let src: Vec<u32> = (100..301).flat_map(|y| o.shot.as_ref().unwrap().px()[y * 800 + 100..y * 800 + 401].to_vec()).collect();
+        assert!(plain.px.iter().zip(&src).all(|(a, b)| a & 0xFFFFFF == b & 0xFFFFFF));
+        tool(&mut o, Tool::Line, 0, 10);
+        drag(&mut o, (150, 200), (350, 200), 4);
+        let marked = o.crop();
+        assert_eq!((marked.w, marked.h), (301, 201));
+        assert_eq!(marked.px[100 * 301 + 150] & 0xFFFFFF, COLORS[0]);
+    }
+    #[test]
+    fn undo_and_redo() {
+        let mut o = overlay(800, 600, 1.0);
+        drag(&mut o, (100, 100), (600, 400), 4);
+        tool(&mut o, Tool::Pen, 0, 4);
+        drag(&mut o, (150, 150), (300, 300), 9);
+        drag(&mut o, (200, 150), (350, 300), 9);
+        o.key(0x5A, true, false);
+        assert_eq!(marks(&o), 1);
+        o.key(0x59, true, false);
+        assert_eq!(marks(&o), 2);
+        assert_eq!(click(&mut o, Btn::Copy), Fx::Copy);
+    }
+    #[test]
+    fn scrolling_changes_the_right_mark() {
+        let mut o = overlay(1000, 800, 1.0);
+        drag(&mut o, (100, 100), (900, 700), 4);
+        // While drawing: the rectangle changes under the hand.
+        tool(&mut o, Tool::Box, 0, 4);
+        o.down(200, 200); o.moved(400, 300); o.wheel(120); o.wheel(120); o.up(400, 300);
+        assert_eq!(thickness(&o), [6]);
+        // Just after: the pointer is still on it.
+        o.wheel(120);
+        assert_eq!(thickness(&o), [7]);
+        // An arrow's head grows with its line.
+        tool(&mut o, Tool::Arrow, 0, 4);
+        drag(&mut o, (500, 600), (800, 400), 5);
+        let head = |o: &Overlay| { let q = o.items[1].segs[1]; (q[2] - q[0]).hypot(q[3] - q[1]) };
+        let before = head(&o);
+        for _ in 0..4 { o.wheel(120); }
+        assert_eq!(thickness(&o), [7, 8]);
+        assert!(head(&o) > before + 10.0);
+        // Away from any mark: only the next one changes.
+        o.moved(700, 200); o.wheel(-120);
+        assert_eq!((thickness(&o), o.thick), (vec![7, 8], 7));
+        // Touchpads send small steps, and the limits hold.
+        for _ in 0..3 { o.wheel(30); }
+        assert_eq!(o.thick, 7);
+        o.wheel(30);
+        assert_eq!(o.thick, 8);
+        for _ in 0..99 { o.wheel(120); } assert_eq!(o.thick, THICKEST);
+        for _ in 0..99 { o.wheel(-120); } assert_eq!(o.thick, 1);
+    }
+    #[test]
+    fn the_brush_is_as_wide_as_the_mark() {
+        let mut o = overlay(1000, 800, 1.5);
+        drag(&mut o, (100, 100), (900, 700), 4);
+        for (t, z, want) in [(Tool::Pen, 4, 6.0), (Tool::Box, 12, 18.0), (Tool::Marker, 4, 24.0)] {
+            tool(&mut o, t, 0, z);
+            o.moved(500, 400); o.frame(0.01);
+            assert_eq!(o.last.brush.as_ref().unwrap().d, want);
+        }
+        o.wheel(120); o.frame(0.01);
+        assert_eq!(o.last.brush.as_ref().unwrap().d, 30.0);
+        // The pointer comes back on edges, outside, and with no tool in hand.
+        for p in [(100, 400), (50, 50)] { o.moved(p.0, p.1); assert_ne!(o.cursor(), 0); }
+        o.moved(500, 400); o.timer(6); o.tool = None; o.frame(0.01);
+        assert!(o.last.brush.is_none() && o.cursor() != 0);
+    }
+    #[test]
+    fn notes_can_be_moved_edited_and_undone() {
+        let mut o = overlay(1000, 800, 1.0);
+        drag(&mut o, (100, 100), (900, 700), 4);
+        tool(&mut o, Tool::Text, 0, 6);
+        let check = |o: &mut Overlay, what: &str| { o.frame(0.01); let a = picture(o); assert!(a.px == full_repaint(o).px, "{what} left stale pixels"); };
+        let click = |o: &mut Overlay, x, y| { o.down(x, y); o.up(x, y); o.frame(0.01); };
+        let say = |o: &mut Overlay, t: &str| for c in t.chars() { o.char(c as u32); o.frame(0.01); };
+        click(&mut o, 300, 300); say(&mut o, "Move me");
+        let p = o.cur.as_ref().unwrap().pts[0];
+        // While typing.
+        drag(&mut o, (320, 305), (420, 355), 6); check(&mut o, "dragging while typing");
+        assert_eq!(o.cur.as_ref().unwrap().pts[0], (p.0 + 100.0, p.1 + 50.0));
+        // Clicking away finishes it, keeps the box and starts nothing new.
+        click(&mut o, 700, 600);
+        assert_eq!((marks(&o), o.picked, o.cur.is_some(), o.last.boxes.len()), (1, Some(0), false, 1)); check(&mut o, "finishing");
+        // Afterwards, with the text tool and with none.
+        drag(&mut o, (420, 355), (520, 405), 6); check(&mut o, "dragging later");
+        assert_eq!(o.items[0].pts[0], (p.0 + 200.0, p.1 + 100.0));
+        o.tool = None; let r = sel(&o);
+        drag(&mut o, (520, 405), (420, 355), 6);
+        assert_eq!((o.items[0].pts[0], sel(&o)), ((p.0 + 100.0, p.1 + 50.0), r));
+        // Undo steps back through the moves before removing the note.
+        o.key(0x5A, true, false); assert_eq!(o.items[0].pts[0], (p.0 + 200.0, p.1 + 100.0)); check(&mut o, "undoing a move");
+        o.key(0x5A, true, false); assert_eq!(marks(&o), 1);
+        o.key(0x5A, true, false); assert_eq!(marks(&o), 0);
+        o.key(0x59, true, false); assert_eq!(marks(&o), 1); check(&mut o, "redo");
+        // A click opens it; Esc puts it back as it was.
+        click(&mut o, 430, 355); say(&mut o, "!"); assert_eq!(o.cur.as_ref().unwrap().text, "Move me!");
+        o.key(0x1B, false, false); assert_eq!(o.items[0].text, "Move me"); check(&mut o, "giving up an edit");
+        click(&mut o, 430, 355); say(&mut o, "!"); click(&mut o, 700, 600); assert_eq!(o.items[0].text, "Move me!");
+        // Many notches of the wheel are one step to undo. The largest size still draws and cleans up.
+        o.moved(430, 355); for _ in 0..60 { o.wheel(120); } check(&mut o, "the largest note");
+        assert_eq!(thickness(&o), [THICKEST]);
+        o.key(0x5A, true, false); assert_eq!(thickness(&o), [6]); check(&mut o, "undoing the size");
+        // It cannot be dragged out of reach.
+        drag(&mut o, (430, 355), (999, 799), 5);
+        assert!(!o.items[0].frame(1.0).and(&sel(&o)).empty());
+        o.key(0x2E, false, false); assert_eq!(marks(&o), 0); check(&mut o, "deleting");
+        o.key(0x5A, true, false); assert_eq!(marks(&o), 1);
+        // The box is never part of the picture.
+        let with = o.crop(); o.picked = None; assert!(with.px == o.crop().px);
+        // Drawing tools go over notes instead of grabbing them.
+        tool(&mut o, Tool::Arrow, 0, 4); let f = o.items[0].frame(1.0); o.moved(f.l + 20, f.t + 20);
+        assert!(o.note_at().is_none());
+    }
+    /// A long run of random dragging, resizing, drawing and scrolling, comparing every step with a
+    /// full repaint.
+    #[test] fn random_use_leaves_no_stale_pixels_1() { random_use(1, 1.0); }
+    #[test] fn random_use_leaves_no_stale_pixels_2() { random_use(2, 1.5); }
+    #[test] fn random_use_leaves_no_stale_pixels_3() { random_use(3, 1.0); }
+    #[test] fn random_use_leaves_no_stale_pixels_4() { random_use(4, 1.25); }
+    fn random_use(seed: u64, s: f32) {
+        {
+            let mut n = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut any = |k: i32| { n ^= n << 13; n ^= n >> 7; n ^= n << 17; (n % k as u64) as i32 };
+            let mut o = overlay(640, 420, s);
+            for step in 0..260 {
+                let r = sel(&o);
+                match any(9) {
+                    0 | 1 if any(3) == 0 => { o.key(0x1B, false, false); }
+                    0..=2 => { let (x, y) = (any(640), any(420)); o.down(x, y); }
+                    3 if !r.empty() => { let (x, y) = ([r.l, r.r - 1, (r.l + r.r) / 2][any(3) as usize], [r.t, r.b - 1, (r.t + r.b) / 2][any(3) as usize]); o.down(x, y); }
+                    4 if !r.empty() => { o.tool = [None, Some(Tool::Arrow), Some(Tool::Box), Some(Tool::Marker)][any(4) as usize]; }
+                    5 => o.wheel(if any(2) == 0 { 120 } else { -120 }),
+                    6 => { o.key(0x5A, true, false); }
+                    _ => {}
+                }
+                for _ in 0..any(6) {
+                    let (x, y) = if any(3) == 0 { (any(640), any(420)) } else { (o.mouse.0 + any(31) - 15, o.mouse.1 + any(31) - 15) };
+                    o.moved(x.clamp(0, 639), y.clamp(0, 419));
+                    if any(4) == 0 { o.key([0x25, 0x26, 0x27, 0x28][any(4) as usize], any(2) == 0, any(2) == 0); }
+                    o.frame(0.03);
+                    let a = picture(&o);
+                    assert!(a.px == full_repaint(&mut o).px, "seed {seed} step {step}: stale pixels, {:?}", o.mode);
+                }
+                if any(3) > 0 { let (x, y) = o.mouse; o.up(x, y); }
+            }
+        }
+    }
+    #[test]
+    fn tiles_merge_and_clear() {
+        let mut t = Tiles::new(1000, 500);
+        t.rect(&Rect::new(10, 10, 700, 300));
+        t.rect(&Rect::new(-50, -50, -1, -1));
+        t.rect(&Rect::new(990, 490, 5000, 5000));
+        let r = t.take();
+        assert_eq!(r, vec![Rect::new(0, 0, 704, 320), Rect::new(960, 480, 1000, 500)]);
+        assert!(t.take().is_empty());
+    }
+}

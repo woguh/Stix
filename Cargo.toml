@@ -1,0 +1,26 @@
+[package]
+name = "stix"
+version = "0.4.2"
+edition = "2021"
+description = "Stix, a fast screenshot tool that lives in the tray"
+# Stix looks for updates in the Releases of this repository.
+repository = "https://github.com/woguh/Stix"
+
+# No dependencies on purpose, and the normal build does not use Rust's standard library either:
+# Stix talks to Windows directly.
+[dependencies]
+
+[features]
+# Adds `--scenes <dir>` (render test pictures), `--clip` and `--bench` (timings).
+dev = []
+
+[profile.release]
+# Two rather than "s": a little larger, but the capture screen draws about five times faster.
+opt-level = 2
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.dev]
+panic = "abort"

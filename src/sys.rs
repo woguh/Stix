@@ -58,7 +58,7 @@ pub fn spawn(f: Box<dyn FnOnce()>) -> bool {
 pub fn read_text(path: &str) -> Option<String> { read_file(path).map(|b| String::from_utf8_lossy(&b).into_owned()) }
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
     unsafe {
-        let h = CreateFileW(w(path).as_ptr(), 0x8000_0000, 1, core::ptr::null_mut(), 3, 0, 0);
+        let h = CreateFileW(w(path).as_ptr(), 0x8000_0000, 1 | 4, core::ptr::null_mut(), 3, 0, 0);
         if h == -1 { return None; }
         let mut size = 0;
         GetFileSizeEx(h, &mut size);

@@ -2,6 +2,11 @@
 
 What changed in each version of Stix, newest first.
 
+## 1.1 (2026-12-27)
+
+- Install new versions from Options with one click. Stix downloads the update, restarts and keeps your settings.
+- "What's new" opens the release page on GitHub instead of a second window.
+
 ## 1.0.1 (2026-12-27)
 
 - Safer to download: Stix and its installer only load Windows' own files, never a fake one lying in the same folder.

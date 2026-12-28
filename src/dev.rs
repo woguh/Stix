@@ -5,7 +5,7 @@ use std::{path::Path, time::Instant};
 
 pub fn run() -> bool {
     let a: Vec<String> = std::env::args().collect();
-    match a.get(1).map(String::as_str) { Some("--scenes") => scenes(Path::new(&a[2])), Some("--bench") => bench(), Some("--readme") => readme(Path::new(&a[2])), Some("--clip") => clip(), Some("--big") => bench_big(), _ => return false }
+    match a.get(1).map(String::as_str) { Some("--scenes") => scenes(Path::new(&a[2])), Some("--bench") => bench(), Some("--fetch") => fetch(), Some("--readme") => readme(Path::new(&a[2])), Some("--clip") => clip(), Some("--big") => bench_big(), _ => return false }
     true
 }
 fn scenes(dir: &Path) {
@@ -54,22 +54,19 @@ fn scenes(dir: &Path) {
     drag(&mut o, (300, 60), (1270, 790), 6);
     hover(&mut o, Btn::Copy);
     save("5-tight-150.png", &picture(&o));
-    for (n, s, taken, listen) in [("6-options.png", 1.0, false, false), ("7-options-taken-150.png", 1.5, true, false), ("8-options-listening.png", 1.0, false, true)] {
+    use crate::update::{News::{self, *}, Release};
+    let r = || Release::made_up("1.2");
+    for (n, s, taken, listen, news) in [("6-options.png", 1.0, false, false, News::Idle), ("7-options-taken-150.png", 1.5, true, false, New(r())), ("8-options-listening.png", 1.0, false, true, Checking),
+        ("u1-new.png", 1.0, false, false, New(r())), ("u2-installing.png", 1.0, false, false, Installing(r())), ("u3-failed.png", 1.0, false, false, Stuck(r(), "Download failed. Try again.")), ("u4-pins-150.png", 1.5, false, false, Stuck(r(), "Close pinned screenshots first."))] {
         let mut set = Settings { folder: "C:\\Users\\someone\\Pictures\\Stix".into(), ..Default::default() };
         let mut p = Options::new(0, s, &set, taken, true);
         p.listening = listen;
-        if taken { p.key(0x09, &mut set); p.news = crate::update::News::New("1.1".into(), String::new()); }
+        p.tell(news);
+        if taken { p.key(0x26, &mut set); }
         p.dirty = true;
         p.frame(1.0, &set);
         let d = p.dib.as_ref().unwrap();
         save(n, &Image { w: d.w, h: d.h, px: d.px().to_vec() });
-    }
-    let log = include_str!("../CHANGELOG.md");
-    for (n, s, v, t) in [("n1-notes", 1.0, "1.1", log.to_string()), ("n2-many-150", 1.5, "1.2", format!("## 1.2 (2027-02-01)\n\n- A made-up change with enough words in it to need a second line in this window.\n\n{log}")), ("n3-none", 1.0, "1.1", String::new())] {
-        let mut p = crate::notes::Notes::new(0, s, v, &t);
-        p.frame();
-        let d = p.dib.as_ref().unwrap();
-        save(&format!("{n}.png"), &Image { w: d.w, h: d.h, px: d.px().to_vec() });
     }
     use crate::setup::{Job::*, *};
     for (n, j, s, had, end, keys) in [("s1-install", Install, 1.0, None, None, false), ("s2-installed", Install, 1.0, None, Some(Ok(())), false), ("s3-update-150", Install, 1.5, Some("0.4.2"), None, true),
@@ -194,4 +191,13 @@ fn clip() {
         CloseClipboard();
         println!("clipboard: size, order and colors are right");
     }
+}
+/// Downloads the installer of the newest release, whatever this version is, and runs nothing.
+fn fetch() {
+    let t = Instant::now();
+    let r = match crate::update::check() { crate::update::News::New(r) => r, n => { println!("{n:?}"); crate::update::Release::made_up(crate::update::VERSION) } };
+    let f = crate::update::fetch(&r);
+    println!("{r:?}: {:?} bytes in {:.0} ms", f.as_ref().map(|f| f.len()), t.elapsed().as_secs_f64() * 1e3);
+    if let (Some(f), Some(to)) = (f, std::env::args().nth(2)) { std::fs::write(to, f).unwrap(); }
+    println!("a release that isn't there: {:?}", crate::update::fetch(&crate::update::Release::made_up("99.9")).map(|f| f.len()));
 }

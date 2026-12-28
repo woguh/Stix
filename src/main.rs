@@ -2,10 +2,9 @@
 #![cfg_attr(not(any(test, feature = "dev")), no_std, no_main, windows_subsystem = "windows")]
 #![cfg_attr(not(feature = "dev"), allow(dead_code))]
 extern crate alloc;
-mod gfx; mod menu; mod notes; mod options; mod output; mod overlay; mod pin; mod raster; mod settings; mod setup; mod sys; mod update; mod win;
+mod gfx; mod menu; mod options; mod output; mod overlay; mod pin; mod raster; mod settings; mod setup; mod sys; mod update; mod win;
 #[cfg(feature = "dev")] mod dev;
 
-use notes::Notes;
 use options::{Ask, Options};
 use overlay::{Fx, Overlay};
 use settings::Settings;
@@ -19,15 +18,16 @@ const SAVED: u32 = 0x8002;
 const CAPTURE: u32 = 0x8003;
 const OPEN_OPTIONS: u32 = 0x8004;
 const CHECKED: u32 = 0x8005;
+const FETCHED: u32 = 0x8007;
 /// Timer 7 looks for updates: soon after starting, then every few hours in case a week has passed.
 const FIRST_LOOK: u32 = 30_000;
 const NEXT_LOOK: u32 = 6 * 3_600_000;
 
 /// What clicking the notification on screen does.
 #[derive(Clone, Copy, PartialEq)]
-enum Click { Nothing, Options, Update }
+enum Click { Nothing, Options }
 
-struct App { set: Settings, disk: Settings, ov: Overlay, opt: Option<Options>, notes: Option<Notes>, icon: H, tag: GUID, taken: bool, news: News, click: Click, tray_msg: u32, clock: f64 }
+struct App { set: Settings, disk: Settings, ov: Overlay, opt: Option<Options>, icon: H, tag: GUID, taken: bool, news: News, setup: Vec<u8>, click: Click, tray_msg: u32, clock: f64 }
 local!(APP: Option<App> = None);
 
 /// Runs `f` on the app, unless Windows called us back in the middle of another call.
@@ -42,6 +42,8 @@ fn tray_tag(path: &str) -> GUID {
     let (a, b) = (mix(0xCBF2_9CE4_8422_2325 ^ LOOK), mix(0x9E37_79B9_7F4A_7C15 ^ LOOK));
     GUID { a: a as u32, b: (a >> 32) as u16, c: (a >> 48) as u16, d: b.to_le_bytes() }
 }
+
+const BLOCKED: &str = "Windows blocked it. Try again.";
 
 impl App {
     fn bind(&mut self) {
@@ -77,11 +79,11 @@ impl App {
         unsafe { Shell_NotifyIconW(1, &d); }
     }
     fn tell(&mut self, n: News) {
-        if let Some(o) = &mut self.opt { (o.news, o.dirty) = (n.clone(), true); }
+        if let Some(o) = &mut self.opt { o.tell(n.clone()); }
         self.news = n;
     }
     fn look_for_update(&mut self) {
-        if self.news == News::Checking { return; }
+        if self.news.busy() { return; }
         self.tell(News::Checking);
         let h = self.ov.hwnd;
         spawn(Box::new(move || unsafe { PostMessageW(h, CHECKED, 0, Box::into_raw(Box::new(update::check())) as isize); }));
@@ -89,12 +91,31 @@ impl App {
     fn update_result(&mut self, n: News) {
         // Offline does not count as checked, so Stix tries again in a few hours.
         if n != News::Offline { self.set.checked = unix_time(); self.persist(); }
-        if let (News::New(v, notes), None) = (&n, &self.opt) {
-            let first = update::headline(notes);
-            self.toast_for(Click::Update, &format!("Stix {v} is out"), &format!("{first}{}Click here to see what's new.", if first.is_empty() { "" } else { "\n" }));
-        }
+        if let (News::New(r), None) = (&n, &self.opt) { self.toast_for(Click::Options, &format!("Stix {} is out", r.version), "Click here to install it or see what's new."); }
         self.tell(n);
         self.rest_soon();
+    }
+    /// Stops installing and says why, if something is in the way.
+    fn stuck(&mut self, why: &'static str) { if let Some(r) = self.news.release().cloned() { self.tell(News::Stuck(r, why)); } }
+    /// Pinned screenshots live only in this copy, so a restart would lose them.
+    fn pins(&mut self) -> bool { let any = unsafe { FindWindowW(w("StixPin").as_ptr(), core::ptr::null()) != 0 }; if any { self.stuck("Close pinned screenshots first."); } any }
+    fn install(&mut self) {
+        let Some(r) = self.news.release().cloned() else { return };
+        if self.news.busy() || self.pins() { return; }
+        self.tell(News::Installing(r.clone()));
+        let h = self.ov.hwnd;
+        if !spawn(Box::new(move || unsafe { PostMessageW(h, FETCHED, 0, Box::into_raw(Box::new(update::fetch(&r))) as isize); })) { self.stuck(BLOCKED); }
+    }
+    /// Setup closes Stix, so it waits for a capture to end and a moment more for its picture to be saved.
+    fn hand_to_setup(&mut self) {
+        let h = self.ov.hwnd;
+        if self.ov.open { unsafe { SetTimer(h, 8, 1_000, 0); } return; }
+        unsafe { KillTimer(h, 8); }
+        let file = core::mem::take(&mut self.setup);
+        if self.pins() { return; }
+        self.persist();
+        let options = self.opt.is_some();
+        if !spawn(Box::new(move || unsafe { PostMessageW(h, FETCHED, 1, setup::update(&file, options) as isize); })) { self.stuck(BLOCKED); }
     }
     fn close_overlay(&mut self) {
         (self.set.color, self.set.thick) = (self.ov.color, self.ov.thick);
@@ -105,7 +126,7 @@ impl App {
     /// Holds memory briefly for a quick second shot, then gives it back.
     fn rest_soon(&self) { unsafe { SetTimer(self.ov.hwnd, 4, 1_500, 0); } }
     fn rest(&mut self) {
-        if self.ov.open || self.opt.is_some() || self.notes.is_some() { return; }
+        if self.ov.open || self.opt.is_some() { return; }
         self.ov.free();
         self.ov.warm();
         gfx::forget_text();
@@ -191,13 +212,6 @@ fn window(class: &str, title: &str, wide: i32, tall: i32) -> (H, f32) {
 }
 /// Shows a window even if Stix was launched hidden.
 fn reveal(h: H) { unsafe { SetWindowPos(h, 0, 0, 0, 0, 0, 0x1 | 0x2 | 0x4 | 0x40); SetForegroundWindow(h); } }
-fn open_notes() {
-    if let Some(h) = app(|a| a.notes.as_ref().map(|o| o.hwnd)).flatten() { unsafe { ShowWindow(h, 9); SetForegroundWindow(h); } return; }
-    let Some(News::New(v, text)) = app(|a| a.news.clone()) else { return };
-    let (h, s) = window("StixNotes", "What's new in Stix", notes::W, notes::HT);
-    app(|a| { let mut n = Notes::new(h, s, &v, &text); n.frame(); a.notes = Some(n); });
-    reveal(h);
-}
 fn open_options() {
     if let Some(h) = app(|a| a.opt.as_ref().map(|o| o.hwnd)).flatten() { unsafe { ShowWindow(h, 9); SetForegroundWindow(h); } return; }
     {
@@ -215,7 +229,9 @@ fn answer(q: Ask) {
         Ask::Listen => unsafe { UnregisterHotKey(main, 1); },
         Ask::Rebind => { app(|a| { a.persist(); a.bind(); }); }
         Ask::Folder => if let Some(f) = output::pick_folder(h) { app(|a| { a.set.folder = f; a.persist(); if let Some(o) = &mut a.opt { o.dirty = true; } }); },
-        Ask::Check => if app(|a| matches!(a.news, News::New(..))).unwrap_or(false) { open_notes(); } else { app(App::look_for_update); },
+        Ask::Check => { app(App::look_for_update); }
+        Ask::Page => if let Some(r) = app(|a| a.news.release().cloned()).flatten() { update::open_page(&r); },
+        Ask::Install => { app(App::install); }
         Ask::Startup => {
             let on = app(|a| a.opt.as_ref().is_some_and(|o| o.startup)).unwrap_or(false);
             settings::set_starts_with_windows(on.then_some(own_path()).as_deref());
@@ -259,6 +275,7 @@ unsafe extern "system" fn main_proc(h: H, m: u32, wp: usize, lp: isize) -> isize
             match wp {
                 4 => { KillTimer(h, 4); app(App::rest); }
                 5 => { KillTimer(h, 5); capture(); }
+                8 => { app(App::hand_to_setup); }
                 7 => { SetTimer(h, 7, NEXT_LOOK, 0); app(|a| if a.set.updates && update::due(a.set.checked, unix_time()) { a.look_for_update(); }); }
                 id => { app(|a| a.ov.timer(id)); }
             }
@@ -268,10 +285,17 @@ unsafe extern "system" fn main_proc(h: H, m: u32, wp: usize, lp: isize) -> isize
         0x7E if open => run(Fx::Close),
         OPEN_OPTIONS => { open_options(); return 0; }
         TRAY => {
-            match lp as u32 & 0xFFFF { 0x400 | 0x401 => { PostMessageW(h, CAPTURE, 0, 0); } 0x7B => tray_menu(), 0x405 => match app(|a| a.click) { Some(Click::Options) => open_options(), Some(Click::Update) => open_notes(), _ => {} }, _ => {} }
+            match lp as u32 & 0xFFFF { 0x400 | 0x401 => { PostMessageW(h, CAPTURE, 0, 0); } 0x7B => tray_menu(), 0x405 => match app(|a| a.click) { Some(Click::Options) => open_options(), _ => {} }, _ => {} }
             return 0;
         }
         CHECKED => { let n = *Box::from_raw(lp as *mut News); app(|a| a.update_result(n)); return 0; }
+        // First the download, then, only if this copy is still here, how setup went.
+        FETCHED if wp == 0 => {
+            let file = *Box::from_raw(lp as *mut Option<Vec<u8>>);
+            app(|a| match file { Some(f) => { a.setup = f; a.hand_to_setup(); } None => a.stuck("Download failed. Try again.") });
+            return 0;
+        }
+        FETCHED => { app(|a| if lp == 0 { a.stuck(BLOCKED); } else if let Some(r) = a.news.release().cloned() { a.tell(News::New(r)); }); return 0; }
         SAVED => {
             match *Box::from_raw(lp as *mut Result<String, String>) {
                 Ok(p) if p.is_empty() => {}
@@ -321,34 +345,6 @@ unsafe extern "system" fn options_proc(h: H, m: u32, wp: usize, lp: isize) -> is
     0
 }
 
-unsafe extern "system" fn notes_proc(h: H, m: u32, wp: usize, lp: isize) -> isize {
-    let (x, y) = xy(lp);
-    let on = |f: &mut dyn FnMut(&mut Notes) -> bool| if app(|a| a.notes.as_mut().is_some_and(f)).unwrap_or(false) { update::open_page(); DestroyWindow(h); };
-    match m {
-        0x0F => {
-            let mut ps = PAINTSTRUCT::default();
-            let dc = BeginPaint(h, &mut ps);
-            app(|a| if let Some(d) = a.notes.as_ref().and_then(|o| o.dib.as_ref()) { BitBlt(dc, 0, 0, d.w, d.h, d.dc, 0, 0, SRCCOPY); });
-            EndPaint(h, &ps);
-        }
-        0x14 => return 1,
-        0x20 if lp & 0xFFFF == 1 => { set_pointer(if app(|a| a.notes.as_ref().is_some_and(|n| n.over())) == Some(true) { 32649 } else { 32512 }); return 1; }
-        0x200 => on(&mut |n| { n.moved(x, y); false }),
-        0x201 | 0x203 => on(&mut |n| n.down(x, y)),
-        0x20A => on(&mut |n| { n.wheel((wp >> 16) as i16 as i32); false }),
-        0x100 if wp == 0x1B => { DestroyWindow(h); }
-        0x100 => on(&mut |n| n.key(wp as u32)),
-        0x2E0 => {
-            let r = &*(lp as *const RECT);
-            on(&mut |n| { n.rescale((wp & 0xFFFF) as f32 / 96.0); false });
-            SetWindowPos(h, 0, r.l, r.t, r.r - r.l, r.b - r.t, 0x14);
-        }
-        0x02 => { app(|a| { a.notes = None; a.rest_soon(); }); }
-        _ => return DefWindowProcW(h, m, wp, lp),
-    }
-    0
-}
-
 #[cfg(any(test, feature = "dev"))]
 fn main() { start() }
 
@@ -374,15 +370,14 @@ pub fn start() {
         RegisterClassExW(&WNDCLASSEXW { size: 80, style: 0x20, proc_: Some(main_proc), inst: inst(), name: a.as_ptr(), icon: large, icon_sm: icon, ..Default::default() });
         RegisterClassExW(&WNDCLASSEXW { size: 80, style: 0x20, proc_: Some(main_proc), inst: inst(), name: side.as_ptr(), icon: large, icon_sm: icon, ..Default::default() });
         RegisterClassExW(&WNDCLASSEXW { size: 80, proc_: Some(options_proc), inst: inst(), cursor: big, name: b.as_ptr(), icon: large, icon_sm: icon, ..Default::default() });
-        let n = w("StixNotes");
-        RegisterClassExW(&WNDCLASSEXW { size: 80, proc_: Some(notes_proc), inst: inst(), name: n.as_ptr(), icon: large, icon_sm: icon, ..Default::default() });
         pin::register();
         // Made once and kept hidden, so a capture only has to show it.
         let hwnd = CreateWindowExW(0x8 | 0x80 | 0x80000, a.as_ptr(), w("Stix").as_ptr(), 0x8000_0000, 0, 0, 1, 1, 0, 0, inst(), core::ptr::null_mut());
         let set = Settings::load();
-        APP.with(|c| *c.borrow_mut() = Some(App { disk: set.clone(), set, ov: Overlay::new(hwnd), opt: None, notes: None, icon, tag: tray_tag(&own_path()), taken: false, news: News::Idle, click: Click::Nothing, tray_msg: RegisterWindowMessageW(w("TaskbarCreated").as_ptr()), clock: now() }));
+        APP.with(|c| *c.borrow_mut() = Some(App { disk: set.clone(), set, ov: Overlay::new(hwnd), opt: None, icon, tag: tray_tag(&own_path()), taken: false, news: News::Idle, setup: vec![], click: Click::Nothing, tray_msg: RegisterWindowMessageW(w("TaskbarCreated").as_ptr()), clock: now() }));
         app(|a| { a.tray(0); a.bind(); if a.taken { a.toast_for(Click::Options, &format!("{} is taken", a.set.hotkey()), "Another app is using it. Click here to pick other keys for Stix."); } a.rest_soon(); });
         SetTimer(hwnd, 7, FIRST_LOOK, 0);
+        if setup::has(&setup::command_line(), setup::OPTIONS) { PostMessageW(hwnd, OPEN_OPTIONS, 0, 0); }
 
         let mut m = MSG::default();
         loop {
@@ -397,7 +392,6 @@ pub fn start() {
                 let t = now();
                 let dt = ((t - a.clock) as f32).min(0.05);
                 a.clock = t;
-                if let Some(n) = &mut a.notes { n.frame(); }
                 a.ov.frame(dt) | a.opt.as_mut().is_some_and(|o| o.frame(dt, &a.set))
             }).unwrap_or(false);
             if busy { DwmFlush(); } else { WaitMessage(); }

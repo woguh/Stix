@@ -29,7 +29,7 @@ It stays out of the way the rest of the time:
 
 Stix doesn't collect anything. There is no account, and your screenshots stay on your PC unless you share them yourself.
 
-It goes online by itself for one thing: once a week it asks GitHub whether there is a new version. GitHub sees your IP address when it does, as any website would. You can turn this off in Options.
+It goes online by itself for one thing: once a week it asks GitHub whether there is a new version. GitHub sees your IP address when it does, as any website would. You can turn this off in Options. It downloads an update only when you choose **Install**.
 
 ## Install
 
@@ -45,7 +45,7 @@ If another app already uses Print Screen, right-click Stix in the tray and pick 
 
 ## Updates
 
-When a new version is out, Stix tells you and shows what changed. It never downloads or installs anything on its own. Get the new **Stix-Setup.exe** and open it: your settings stay.
+When a new version is out, Stix tells you. In **Options**, choose **Install** and Stix updates itself, restarts and keeps your settings. Nothing is downloaded until you do. **What's new** shows what changed.
 
 To look right away, go to **Options** and choose **Check now**.
 

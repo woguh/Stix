@@ -6,6 +6,9 @@ use core::ptr::{null, null_mut};
 /// Windows lists what is under here as installed apps.
 const LIST: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
 
+/// Opens Options right after starting.
+pub const OPTIONS: &str = "/options";
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Job { Install, Remove }
 
@@ -15,7 +18,7 @@ pub fn job(exe: &str, line: &str) -> Option<Job> {
     holds(&exe[exe.rfind('\\').map_or(0, |i| i + 1)..], "setup").then_some(Job::Install)
 }
 fn holds(text: &str, part: &str) -> bool { text.as_bytes().windows(part.len()).any(|p| p.eq_ignore_ascii_case(part.as_bytes())) }
-fn has(line: &str, word: &str) -> bool { line.split_whitespace().any(|w| w.eq_ignore_ascii_case(word)) }
+pub fn has(line: &str, word: &str) -> bool { line.split_whitespace().any(|w| w.eq_ignore_ascii_case(word)) }
 pub fn command_line() -> String {
     unsafe {
         let p = GetCommandLineW();
@@ -84,14 +87,14 @@ fn shortcut(at: &str, p: &Places) -> bool {
         ok
     }
 }
-fn install(startup: bool, desktop: bool) -> Result<(), String> {
+fn install(startup: bool, desktop: bool, options: bool) -> Result<(), String> {
     let p = places()?;
     let me = read_file(&own_path()).ok_or("Setup can't read its own file. Download it again.")?;
     let new = format!("{}.new", p.exe);
     if !make_dirs(&p.dir) || !write_file(&new, &me) { delete(&new); return Err("Windows blocked writing to your Programs folder.".into()); }
     // The new copy is complete before the old one closes, so a failure leaves a working Stix.
     if !stop(None) { delete(&new); return Err("Stix is still open. Quit it from the tray first.".into()); }
-    if !patient(|| unsafe { MoveFileExW(w(&new).as_ptr(), w(&p.exe).as_ptr(), 1 | 8) != 0 }) { delete(&new); start(&p); return Err("Windows blocked replacing the old version.".into()); }
+    if !patient(|| unsafe { MoveFileExW(w(&new).as_ptr(), w(&p.exe).as_ptr(), 1 | 8) != 0 }) { delete(&new); start(&p, options); return Err("Windows blocked replacing the old version.".into()); }
     let had = p.made_desktop();
     if !shortcut(&p.menu, &p) { return Err("Windows blocked adding Stix to the Start menu.".into()); }
     if desktop { shortcut(&p.desk, &p); } else if had { delete(&p.desk); }
@@ -100,10 +103,11 @@ fn install(startup: bool, desktop: bool) -> Result<(), String> {
     for (k, v) in [("DisplayName", NAME), ("DisplayVersion", VERSION), ("Publisher", owner), ("DisplayIcon", &p.exe), ("InstallLocation", &p.dir), ("URLInfoAbout", REPO),
         ("UninstallString", &format!("\"{}\" /uninstall", p.exe)), ("QuietUninstallString", &format!("\"{}\" /uninstall /S", p.exe)), ("Desktop", if desktop { "1" } else { "0" })] { settings::reg_set(&p.key, k, v); }
     for (k, v) in [("EstimatedSize", kb(me.len())), ("NoModify", 1), ("NoRepair", 1)] { settings::reg_set_number(&p.key, k, v); }
-    start(&p);
+    start(&p, options);
     Ok(())
 }
-fn start(p: &Places) { if exists(&p.exe) { unsafe { ShellExecuteW(0, w("open").as_ptr(), w(&p.exe).as_ptr(), null(), w(&p.dir).as_ptr(), 1); } } }
+/// Starts the installed Stix, with its Options open if that is where the update began.
+fn start(p: &Places, options: bool) { if exists(&p.exe) { unsafe { ShellExecuteW(0, w("open").as_ptr(), w(&p.exe).as_ptr(), w(if options { OPTIONS } else { "" }).as_ptr(), w(&p.dir).as_ptr(), 1); } } }
 /// Takes away only what setup put there. Folders go only if nothing else is in them.
 fn remove(all: bool) -> Result<(), String> {
     let p = places()?;
@@ -120,26 +124,41 @@ fn remove(all: bool) -> Result<(), String> {
     }
     Ok(())
 }
-/// Starts a program that shares the files this one holds open.
-unsafe fn launch(exe: &str, line: &str, dir: &str, flags: u32) -> bool {
-    let start = STARTUPINFOW { size: 104, ..Default::default() };
-    CreateProcessW(w(exe).as_ptr(), w(line).as_mut_ptr(), null_mut(), null_mut(), 1, flags, null_mut(), w(dir).as_ptr(), &start, &mut PROCESS_INFORMATION::default()) != 0
+/// Starts a program that shares the files this one holds open. 0 if it would not start.
+unsafe fn launch(exe: &str, line: &str, dir: &str, flags: u32) -> H {
+    let (start, mut p) = (STARTUPINFOW { size: 104, ..Default::default() }, PROCESS_INFORMATION::default());
+    if CreateProcessW(w(exe).as_ptr(), w(line).as_mut_ptr(), null_mut(), null_mut(), 1, flags, null_mut(), w(dir).as_ptr(), &start, &mut p) == 0 { return 0; }
+    CloseHandle(p.thread);
+    p.process
 }
-/// An app can't delete its own file, so removal runs from a copy in the temporary folder. The copy is
-/// opened so that Windows deletes it as soon as nothing holds it any more.
-fn hand_over(silent: bool) -> bool {
+/// Runs a program from the temporary folder, opened so that Windows deletes it as soon as nothing
+/// holds it any more. 0 if it would not start.
+fn run_once(what: &str, file: &[u8], words: &str) -> H {
     let mut b = [0u16; 300];
     unsafe {
-        if GetTempPathW(300, b.as_mut_ptr()) == 0 { return false; }
+        if GetTempPathW(300, b.as_mut_ptr()) == 0 { return 0; }
         let dir = from_w(&b);
-        let at = format!("{dir}{NAME}-remove-{}.exe", unix_time());
-        let Some(me) = read_file(&own_path()) else { return false };
-        if !write_file(&at, &me) { return false; }
+        let at = format!("{dir}{NAME}-{what}-{}.exe", unix_time());
+        if !write_file(&at, file) { delete(&at); return 0; }
         let share = SECURITY_ATTRIBUTES { size: 24, desc: null_mut(), inherit: 1 };
         let held = CreateFileW(w(&at).as_ptr(), 0, 1 | 4, &share as *const _ as PVOID, 3, 0x400_0000, 0);
-        if held == -1 { delete(&at); return false; }
-        launch(&at, &format!("\"{at}\" /uninstall /copy{}", if silent { " /S" } else { "" }), &dir, 0)
+        if held == -1 { delete(&at); return 0; }
+        let p = launch(&at, &format!("\"{at}\" /copy {words}"), &dir, 0);
+        CloseHandle(held);
+        p
     }
+}
+/// An app can't delete its own file, so removal runs from a copy.
+fn hand_over(silent: bool) -> bool { read_file(&own_path()).is_some_and(|me| run_once("remove", &me, if silent { "/uninstall /S" } else { "/uninstall" }) != 0) }
+/// Installs a downloaded version over this one, which closes this one. So coming back means it went
+/// wrong, unless this copy was never installed: then setup's own window takes over, and it is true.
+pub fn update(file: &[u8], options: bool) -> bool {
+    let installed = places().is_ok_and(|p| p.exe.eq_ignore_ascii_case(&own_path()));
+    let p = run_once("setup", file, &if !installed { String::new() } else if options { format!("/S {OPTIONS}") } else { "/S".into() });
+    if p == 0 { return false; }
+    if installed { unsafe { WaitForSingleObject(p, u32::MAX); } }
+    unsafe { CloseHandle(p); }
+    !installed
 }
 /// The copy's last act. Its file can only go once it has fully closed, so something else has to hold
 /// it until then: Windows' own ping, talking to this PC only, which ends by itself after a second.
@@ -302,7 +321,7 @@ fn go(h: H) {
     let Some((job, done, on)) = with(|a| (a.job, a.step == Step::Done, a.on)) else { return };
     if done { unsafe { DestroyWindow(h); } return; }
     set_pointer(32514);
-    let r = if job == Job::Install { install(on[0], on[1]) } else { remove(on[0]) };
+    let r = if job == Job::Install { install(on[0], on[1], false) } else { remove(on[0]) };
     set_pointer(32512);
     with(|a| a.finish(r));
 }
@@ -341,7 +360,7 @@ pub fn run(job: Job, line: &str) {
     // A first install starts with Windows unless switched off. An update keeps what was chosen.
     let on = if job == Job::Remove { [false; 2] } else { [had.is_none() || settings::starts_with_windows(), p.as_ref().is_some_and(|p| p.made_desktop())] };
     if silent {
-        let r = if job == Job::Install { install(on[0], on[1]) } else { remove(false) };
+        let r = if job == Job::Install { install(on[0], on[1], has(line, OPTIONS)) } else { remove(false) };
         if copy { hold_on(); }
         unsafe { ExitProcess(r.is_err() as u32) }
     }

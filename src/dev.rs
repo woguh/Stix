@@ -10,11 +10,15 @@ pub fn run() -> bool {
 }
 fn scenes(dir: &Path) {
     let save = |n: &str, i: &Image| output::save(&dir.join(n).to_string_lossy(), i).unwrap();
-    for s in [1.0, 1.5] {
+    for s in [1.0, 1.5, 2.0] {
         let r = crate::raster::Rect::new;
         let k = |v: i32| (v as f32 * s) as i32;
         let mut o = overlay(k(960), k(560), s);
-        windows_are(&mut o, &[r(k(130), k(120), k(760), k(470))]);
+        round_windows_are(&mut o, &[r(k(130), k(120), k(760), k(470))], 8.0 * s - 1.0);
+        o.moved(k(400), k(300)); o.frame(1.0); o.down(k(400), k(300)); o.up(k(400), k(300)); o.frame(1.0);
+        save(&format!("n0-taken-{s}.png"), &picture(&o));
+        let mut o = overlay(k(960), k(560), s);
+        round_windows_are(&mut o, &[r(k(130), k(120), k(760), k(470))], 8.0 * s - 1.0);
         o.moved(k(400), k(300)); o.frame(1.0);
         save(&format!("n1-window-{s}.png"), &picture(&o));
         o.down(k(200), k(120));
@@ -149,7 +153,7 @@ fn readme(dir: &Path) {
         put(c, name, if i == 0 { Face::Bold } else { Face::Ui }, 38, 56, y + 32, WHITE);
         let r = Rect::wh(360, y, ms * 1200 / 280, 64);
         c.rrect(r.l as f32, r.t as f32, r.w() as f32, r.h() as f32, 0.0, if i == 0 { PURPLE } else { DEEP }, 1.0);
-        if i == 0 { frame(c, r, 2.0); }
+        if i == 0 { frame(c, r, 2.0, 0.0); }
         let t = text(&format!("{ms} ms"), Face::Bold, 28);
         let tag = Rect::wh(r.r + 24, y + 8, t.w + 32, 48);
         pill(c, &tag, 2.0);
@@ -219,6 +223,24 @@ fn clip() {
         assert_eq!(px.iter().map(|v| v & 0xFF).collect::<Vec<_>>(), [4, 5, 6, 1, 2, 3]);
         CloseClipboard();
         println!("clipboard: size, order and colors are right");
+        let png = RegisterClipboardFormatW(w("PNG").as_ptr());
+        let round = Image { w: 3, h: 2, px: vec![0, 0x80112233, 0xFF112233, 0xFF112233, 0xFF112233, 0xFF112233] };
+        assert!(output::copy_round(&round), "round copy failed");
+        assert!(OpenClipboard(0) != 0);
+        assert_eq!((EnumClipboardFormats(0), EnumClipboardFormats(png)), (png, 8));
+        let f = std::slice::from_raw_parts(GlobalLock(GetClipboardData(png)) as *const u8, 26);
+        assert_eq!((&f[1..4], f[19], f[23], f[25]), (&b"PNG"[..], 3, 2, 6));
+        let px = std::slice::from_raw_parts((GlobalLock(GetClipboardData(8)) as *const u8).add(40) as *const u32, 6);
+        assert_eq!((px[3] & 0xFFFFFF, px[5] & 0xFFFFFF), (0xFFFFFF, 0x112233));
+        CloseClipboard();
+        println!("clipboard: a round one is a PNG first, then a picture with white corners");
+        // Not by way of a helper: one started from here would use the real clipboard.
+        let (n, m) = (2560usize, 1392usize);
+        let mut big = Image { w: n as i32, h: m as i32, px: (0..n * m).map(|i| 0xFF000000 | (i as u32 / 7).wrapping_mul(2654435761) >> 12).collect() };
+        crate::raster::Shape { r: crate::raster::Rect::new(0, 0, big.w, big.h), round: 7.0 }.cut(&mut big.px, big.w, big.h);
+        let t = Instant::now();
+        assert!(output::copy_round(&big));
+        println!("clipboard: a round one of {n} x {m} takes {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
     }
 }
 /// Downloads the installer of the newest release, whatever this version is, and runs nothing.

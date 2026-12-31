@@ -106,6 +106,7 @@ extern "system" {
     pub fn GetClipboardOwner() -> H;
     pub fn EnumClipboardFormats(f: u32) -> u32;
     pub fn EndMenu() -> i32;
+    pub fn RegisterClipboardFormatW(n: *const u16) -> u32;
     pub fn OpenClipboard(h: H) -> i32;
     pub fn GetClipboardData(f: u32) -> H;
     pub fn CreateWindowStationW(n: *const u16, f: u32, a: u32, s: PVOID) -> H;
@@ -149,6 +150,7 @@ extern "system" {
 #[link(name = "kernel32")]
 extern "system" {
     pub fn GetModuleHandleW(n: *const u16) -> H;
+    pub fn GetProcAddress(m: H, n: *const u8) -> H;
     pub fn GetModuleFileNameW(h: H, s: *mut u16, n: u32) -> u32;
     pub fn GetLastError() -> u32;
     pub fn SetDefaultDllDirectories(f: u32) -> i32;
@@ -237,6 +239,8 @@ extern "system" {
     pub fn CoInitializeEx(p: PVOID, f: u32) -> i32;
     pub fn CoCreateInstance(c: *const GUID, o: PVOID, ctx: u32, i: *const GUID, out: *mut PVOID) -> i32;
     pub fn CoTaskMemFree(p: PVOID);
+    pub fn CreateStreamOnHGlobal(g: H, free: i32, out: *mut Obj) -> i32;
+    pub fn GetHGlobalFromStream(s: Obj, out: *mut H) -> i32;
 }
 #[link(name = "gdiplus")]
 extern "system" {
@@ -244,6 +248,7 @@ extern "system" {
     pub fn GdiplusShutdown(t: usize);
     pub fn GdipCreateBitmapFromScan0(w: i32, h: i32, stride: i32, fmt: i32, bits: *const u8, out: *mut PVOID) -> i32;
     pub fn GdipSaveImageToFile(i: PVOID, f: *const u16, c: *const GUID, p: *const EncoderParameters) -> i32;
+    pub fn GdipSaveImageToStream(i: PVOID, s: Obj, c: *const GUID, p: *const EncoderParameters) -> i32;
     pub fn GdipDisposeImage(i: PVOID) -> i32;
 }
 
@@ -290,10 +295,26 @@ pub fn monitors() -> Vec<RECT> {
     unsafe { EnumDisplayMonitors(0, core::ptr::null(), add, &mut v as *mut Vec<RECT> as isize); }
     v
 }
-/// Where every window that can be seen is, the topmost first, without the desktop itself and `skip`.
-pub fn windows(skip: H) -> Vec<RECT> {
+/// How far Windows rounds a window's corners, in pixels of an unscaled screen.
+unsafe fn rounding(h: H) -> i32 {
+    // What the window asked for: 0 leaves it to Windows, 1 is square, 2 round, 3 a little round.
+    // Before Windows 11 there is no answer, and nothing is round.
+    let mut asked = 0u32;
+    if DwmGetWindowAttribute(h, 33, &mut asked as *mut _ as PVOID, 4) != 0 { return 0; }
+    let style = GetWindowLongPtrW(h, -16);
+    // Left to Windows, only windows with a frame are round. No maximized one is.
+    let round = match asked { 0 if style & 0x4_0000 != 0 || style & 0xC0_0000 == 0xC0_0000 => 8, 2 => 8, 3 => 4, _ => 0 };
+    if round == 0 || style & 0x100_0000 != 0 { return 0; }
+    // Nor is one that is snapped to a side. Older versions of Windows can't tell.
+    let snapped = GetProcAddress(GetModuleHandleW(w("user32.dll").as_ptr()), c"IsWindowArranged".as_ptr() as _);
+    if snapped != 0 && core::mem::transmute::<isize, unsafe extern "system" fn(H) -> i32>(snapped)(h) != 0 { return 0; }
+    round
+}
+/// Where every window that can be seen is and how far its corners are rounded, the topmost first,
+/// without the desktop itself and `skip`.
+pub fn windows(skip: H) -> Vec<(RECT, f32)> {
     unsafe extern "system" fn add(h: H, out: isize) -> i32 {
-        let (skip, out) = &mut *(out as *mut (H, Vec<RECT>));
+        let (skip, out) = &mut *(out as *mut (H, Vec<(RECT, f32)>));
         if h == *skip || IsWindowVisible(h) == 0 || IsIconic(h) != 0 { return 1; }
         let style = GetWindowLongPtrW(h, -20);
         // Some are there but can't be seen: hidden by Windows, let clicks through, or are see-through.
@@ -308,11 +329,20 @@ pub fn windows(skip: H) -> Vec<RECT> {
         // What is seen of it, without the invisible border that Windows puts around for resizing.
         let mut r = RECT::default();
         if DwmGetWindowAttribute(h, 9, &mut r as *mut _ as PVOID, 16) != 0 { GetWindowRect(h, &mut r); }
-        if r.r - r.l >= 16 && r.b - r.t >= 16 { out.push(r); }
+        if r.r - r.l < 16 || r.b - r.t < 16 { return 1; }
+        let mut round = rounding(h) as f32;
+        if round > 0.0 {
+            // The outermost line of a rounded window is half see-through, so what is behind it shows.
+            let mut rim = 1i32;
+            if DwmGetWindowAttribute(h, 37, &mut rim as *mut _ as PVOID, 4) != 0 { rim = 1; }
+            round = round * monitor_at((r.l + r.r) / 2, (r.t + r.b) / 2).2 - rim as f32;
+            r = RECT { l: r.l + rim, t: r.t + rim, r: r.r - rim, b: r.b - rim };
+        }
+        out.push((r, round.max(0.0)));
         1
     }
     let mut v = (skip, Vec::new());
-    unsafe { EnumWindows(add, &mut v as *mut (H, Vec<RECT>) as isize); }
+    unsafe { EnumWindows(add, &mut v as *mut (H, Vec<(RECT, f32)>) as isize); }
     v.1
 }
 /// The monitor holding a screen point: (whole area, work area, scale).

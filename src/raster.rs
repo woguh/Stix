@@ -45,6 +45,40 @@ impl Rect {
     pub fn covers(&self, o: &Rect) -> bool { self.l <= o.l && self.t <= o.t && self.r >= o.r && self.b >= o.b }
 }
 
+/// A window as it is seen: where it is, and how round its corners are. 0 is square.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+pub struct Shape { pub r: Rect, pub round: f32 }
+impl Shape {
+    /// The squares that hold everything there is to cut.
+    pub fn corners(&self) -> [Rect; 4] {
+        let (r, n) = (&self.r, self.round.ceil() as i32);
+        [Rect::wh(r.l, r.t, n, n), Rect::wh(r.r - n, r.t, n, n), Rect::wh(r.l, r.b - n, n, n), Rect::wh(r.r - n, r.b - n, n, n)]
+    }
+    /// From the middle of a pixel to the center of the corner it is in.
+    fn to_center(&self, x: i32, y: i32) -> (f32, f32) {
+        let (r, k, x, y) = (&self.r, self.round, x as f32 + 0.5, y as f32 + 0.5);
+        (x.clamp(r.l as f32 + k, r.r as f32 - k) - x, y.clamp(r.t as f32 + k, r.b as f32 - k) - y)
+    }
+    /// How much of a pixel belongs to the window, of 256.
+    pub fn cover(&self, x: i32, y: i32) -> u32 { let (dx, dy) = self.to_center(x, y); ((self.round - dx.hypot(dy) + 0.5).clamp(0.0, 1.0) * 256.0) as u32 }
+    /// Makes what is outside of the corners see-through. Pixels on the curve show what is behind the
+    /// window too, so they take their color from just inside.
+    pub fn cut(&self, px: &mut [u32], w: i32, h: i32) {
+        for q in self.corners() {
+            let q = q.and(&Rect::new(0, 0, w, h));
+            for y in q.t..q.b { for x in q.l..q.r {
+                let a = self.cover(x, y);
+                if a >= 256 { continue; }
+                let (dx, dy) = self.to_center(x, y);
+                let far = dx.hypot(dy);
+                let k = (far - self.round + 1.5).min(far) / far;
+                let (ix, iy) = ((x as f32 + 0.5 + dx * k).floor() as i32, (y as f32 + 0.5 + dy * k).floor() as i32);
+                px[(y * w + x) as usize] = if a == 0 { 0 } else { px[(iy.clamp(0, h - 1) * w + ix.clamp(0, w - 1)) as usize] & 0xFFFFFF | a << 24 };
+            } }
+        }
+    }
+}
+
 #[inline(always)]
 pub fn blend(d: u32, c: u32, a: u32) -> u32 {
     let ia = 256 - a;

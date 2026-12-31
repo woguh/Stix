@@ -20,6 +20,7 @@ const CAPTURE: u32 = 0x8003;
 const OPEN_OPTIONS: u32 = 0x8004;
 const CHECKED: u32 = 0x8005;
 const FETCHED: u32 = 0x8007;
+const NOT_COPIED: u32 = 0x8008;
 /// Timer 7 looks for updates: soon after starting, then every few hours in case a week has passed.
 const FIRST_LOOK: u32 = 30_000;
 const NEXT_LOOK: u32 = 6 * 3_600_000;
@@ -170,7 +171,16 @@ fn carry_out(fx: Fx) {
     match fx {
         Fx::Close => { app(App::close_overlay); }
         Fx::Copy | Fx::Search => {
-            if !output::copy(hwnd, &take()) { app(|a| a.toast("Not copied", "Another app is using the clipboard. Try again.")); }
+            let mut img = take();
+            if img.cut() {
+                // Rounded corners take some work, which goes on after the screen is free again.
+                if fx == Fx::Search { img = img.on(raster::WHITE); } else {
+                    let job = move || if !output::copy(hwnd, &img) { unsafe { PostMessageW(hwnd, NOT_COPIED, 0, 0); } };
+                    if !spawn(Box::new(job)) { unsafe { PostMessageW(hwnd, NOT_COPIED, 0, 0); } }
+                    return;
+                }
+            }
+            if !output::copy(hwnd, &img) { unsafe { PostMessageW(hwnd, NOT_COPIED, 0, 0); } }
             else if fx == Fx::Search { output::open_url("https://www.google.com/?olud"); app(|a| a.toast("Picture copied", "Press Ctrl+V on the Google page to search with it.")); }
         }
         Fx::Save => {
@@ -317,6 +327,7 @@ unsafe extern "system" fn main_proc(h: H, m: u32, wp: usize, lp: isize) -> isize
             return 0;
         }
         FETCHED => { app(|a| if lp == 0 { a.stuck(BLOCKED); } else if let Some(r) = a.news.release().cloned() { a.tell(News::New(r)); }); return 0; }
+        NOT_COPIED => { app(|a| a.toast("Not copied", "Another app is using the clipboard. Try again.")); return 0; }
         SAVED => {
             match *Box::from_raw(lp as *mut Result<String, String>) {
                 Ok(p) if p.is_empty() => {}

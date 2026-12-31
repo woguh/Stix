@@ -239,7 +239,9 @@ struct Chrome {
     s: f32, sel: Rect, label: Option<(Rect, String)>, bars: Option<Bars>, t: f32, hover: Option<Btn>, tool: Option<Tool>,
     color: u8, thick: i32, undo: bool, pal: Option<Rect>, tip: Option<(Rect, Btn)>, hint: Option<Rect>, caret: Option<(Rect, u32)>, gauge: Option<Gauge>, brush: Option<Brush>, boxes: Vec<Rect>,
     /// The window a click would take, and the magnifier.
-    aim: Option<Rect>, lens: Option<Lens>,
+    aim: Option<Shape>, lens: Option<Lens>,
+    /// The window that the selection is, if its corners are rounded.
+    cut: Option<Shape>,
 }
 /// Shows the pixels where an edge is being placed. `at` is the one in the middle, `sel` the selection.
 #[derive(Clone, PartialEq)]
@@ -342,7 +344,7 @@ impl Chrome {
         if let Some(r) = &self.hint { d.rect(&r.grow(2)); }
         if let Some((r, _)) = &self.caret { d.rect(&r.grow(3)); }
         let k = (3.0 * self.s) as i32 + 2;
-        for r in self.boxes.iter().chain(&self.aim) { for q in [Rect::new(r.l, r.t, r.r, r.t), Rect::new(r.l, r.b, r.r, r.b), Rect::new(r.l, r.t, r.l, r.b), Rect::new(r.r, r.t, r.r, r.b)] { d.rect(&q.grow(k)); } }
+        for r in self.boxes.iter().chain(self.aim.as_ref().map(|a| &a.r)) { for q in [Rect::new(r.l, r.t, r.r, r.t), Rect::new(r.l, r.b, r.r, r.b), Rect::new(r.l, r.t, r.l, r.b), Rect::new(r.r, r.t, r.r, r.b)] { d.rect(&q.grow(k)); } }
     }
     /// The frame around the selection, limited to what a change from `self` to `new` touches. An
     /// edge that stays on its line only changes at its ends and at the grip in its middle.
@@ -376,9 +378,9 @@ impl Chrome {
         let near = |r: &Rect, n: i32| !r.grow(n).and(&clip).empty();
         let along = |r: &Rect, n: i32| near(r, n) && !r.grow(-n).covers(&clip);
         let pad = (22.0 * s) as i32 + 2;
-        if !self.sel.empty() && along(&self.sel, (6.0 * s) as i32 + 3) { frame(c, self.sel, s); }
+        if !self.sel.empty() && along(&self.sel, (6.0 * s) as i32 + 3) { frame(c, self.sel, s, self.cut.map_or(0.0, |a| a.round)); }
         for r in self.boxes.iter().filter(|r| along(r, (3.0 * s) as i32 + 3)) { dashes(c, r, s); }
-        if let Some(r) = self.aim.as_ref().filter(|r| along(r, (3.0 * s) as i32 + 3)) { outline(c, r, s); }
+        if let Some(a) = self.aim.as_ref().filter(|a| along(&a.r, (3.0 * s) as i32 + 3 + a.round as i32)) { outline(c, a, s); }
         if let Some(b) = self.brush.as_ref().filter(|b| near(&b.r, 0)) { b.paint(c, s); }
         if let Some((r, t)) = self.label.as_ref().filter(|l| near(&l.0, 2)) {
             pill(c, r, s);
@@ -485,8 +487,14 @@ fn dashes(c: &mut Canvas, r: &Rect, s: f32) {
     for q in &tall { if !q.and(&clip).empty() { for y in (first(q.t, clip.t)..q.b.min(clip.b)).step_by(2 * on as usize) { fill(Rect::new(q.l, y, q.r, (y + on).min(q.b)), WHITE); } } }
 }
 /// Marks the window a click would take, just inside its edges, so it shows on one that fills the screen.
-fn outline(c: &mut Canvas, r: &Rect, s: f32) {
-    let d = |v: f32| (v * s).round().max(1.0) as i32;
+fn outline(c: &mut Canvas, a: &Shape, s: f32) {
+    let (r, d) = (&a.r, |v: f32| (v * s).round().max(1.0) as i32);
+    if a.round > 0.0 {
+        // Between two depths inside the edge, all along the curve.
+        let mut ring = |from: i32, to: i32, col: u32, alpha: f32| { let (m, t) = ((from + to) as f32 / 2.0, (to - from) as f32); c.ring(r.l as f32 + m, r.t as f32 + m, r.w() as f32 - 2.0 * m, r.h() as f32 - 2.0 * m, (a.round - m).max(0.0), t, col, alpha); };
+        ring(d(2.0), d(2.0) + d(1.0), PLUM, 0.6);
+        return ring(0, d(2.0), LIFT, 1.0);
+    }
     let ring = |c: &mut Canvas, r: Rect, k: i32, col: u32, a: f32| for q in [Rect::new(r.l, r.t, r.r, r.t + k), Rect::new(r.l, r.b - k, r.r, r.b), Rect::new(r.l, r.t + k, r.l + k, r.b - k), Rect::new(r.r - k, r.t + k, r.r, r.b - k)] { c.fill(q, col, a); };
     ring(c, *r, d(2.0), LIFT, 1.0);
     ring(c, r.grow(-d(2.0)), d(1.0), PLUM, 0.6);
@@ -546,17 +554,27 @@ impl Brush {
 }
 /// The selection's frame: thin sticks, the logo's corner brackets, and a grip on each side long
 /// enough to pull.
-pub fn frame(c: &mut Canvas, r: Rect, s: f32) {
+/// With `round`, the brackets follow the curve of a window's corners.
+pub fn frame(c: &mut Canvas, r: Rect, s: f32, round: f32) {
     let wd = (1.6 * s).max(1.0).round();
     let (l, t, rr, b) = (r.l as f32 - wd / 2.0, r.t as f32 - wd / 2.0, r.r as f32 + wd / 2.0, r.b as f32 + wd / 2.0);
-    let sticks = [[l, t, rr, t], [l, b, rr, b], [l, t, l, b], [rr, t, rr, b]];
-    for q in &sticks { c.stick(q[0], q[1], q[2], q[3], wd + 2.0 * s.max(1.0), PLUM, 0.5); }
-    for q in &sticks { c.stick(q[0], q[1], q[2], q[3], wd, WHITE, 1.0); }
     let (rw, rh) = (r.w() as f32, r.h() as f32);
     let (gx, gy, g) = ((15.0 * s).min(rw / 3.0), (15.0 * s).min(rh / 3.0), 8.0 * s);
+    let k = if round > 0.0 { (round + wd / 2.0).min(gx).min(gy) } else { 0.0 };
+    // The brackets cover the ends.
+    let sticks = [[l + k, t, rr - k, t], [l + k, b, rr - k, b], [l, t + k, l, b - k], [rr, t + k, rr, b - k]];
+    for q in &sticks { c.stick(q[0], q[1], q[2], q[3], wd + 2.0 * s.max(1.0), PLUM, 0.5); }
+    for q in &sticks { c.stick(q[0], q[1], q[2], q[3], wd, WHITE, 1.0); }
     let (cx, cy) = ((l + rr) / 2.0, (t + b) / 2.0);
     let mut hold = vec![];
-    for (x, dx) in [(l, gx), (rr, -gx)] { for (y, dy) in [(t, gy), (b, -gy)] { hold.push([x, y, x + dx, y]); hold.push([x, y, x, y + dy]); } }
+    for (x, dx) in [(l, gx), (rr, -gx)] { for (y, dy) in [(t, gy), (b, -gy)] {
+        let (kx, ky) = (k.copysign(dx), k.copysign(dy));
+        hold.push([x + kx, y, x + dx, y]); hold.push([x, y + ky, x, y + dy]);
+        if k > 0.0 {
+            let at = |i: i32| { let a = i as f32 * core::f32::consts::FRAC_PI_8; (x + kx * (1.0 - a.sin()), y + ky * (1.0 - a.cos())) };
+            for i in 0..4 { let (p, q) = (at(i), at(i + 1)); hold.push([p.0, p.1, q.0, q.1]); }
+        }
+    } }
     if rw > 80.0 * s { hold.push([cx - g, t, cx + g, t]); hold.push([cx - g, b, cx + g, b]); }
     if rh > 80.0 * s { hold.push([l, cy - g, l, cy + g]); hold.push([rr, cy - g, rr, cy + g]); }
     for (w, col) in [(7.0, WHITE), (4.0, PURPLE)] { for q in &hold { c.stick(q[0], q[1], q[2], q[3], w * s, col, 1.0); } }
@@ -598,7 +616,9 @@ pub struct Overlay {
     picked: Option<usize>, editing: Option<(usize, Item)>, held: Option<(Option<usize>, Item)>, run: Option<usize>, items: Vec<Item>, undos: Vec<Op>, redos: Vec<Op>, cur: Option<Item>,
     hover: Option<Btn>, pressed: Option<Btn>, pal: bool, tip_on: bool, caret_on: bool, bars_t: f32, motion: bool,
     /// The windows on the frozen picture, and whether a click takes the one under the pointer.
-    behind: Vec<Rect>, aiming: bool,
+    behind: Vec<Shape>, aiming: bool,
+    /// The window that was clicked last. It counts for as long as the selection is still that window.
+    took: Shape,
     /// The magnifier: whether it is up, how far it has appeared, for how long the pointer has been
     /// slow, and where that was last looked at.
     lens: bool, lens_t: f32, slow: u8, pace: (i32, i32),
@@ -614,7 +634,7 @@ impl Overlay {
     pub fn new(hwnd: H) -> Self {
         Overlay { hwnd, wdc: if hwnd != 0 { unsafe { GetDC(hwnd) } } else { 0 }, open: false, views: vec![], turn: 0, ox: 0, oy: 0, w: 0, h: 0, shot: None, strip: None, sel: Rect::default(), mode: Mode::Idle,
             tool: None, color: 0, thick: 4, gauge: None, spin: 0, pointer: 32512, busy: false, picked: None, editing: None, held: None, run: None, items: vec![], undos: vec![], redos: vec![], cur: None, hover: None, pressed: None, pal: false, tip_on: false, caret_on: true, bars_t: 0.0,
-            motion: true, behind: vec![], aiming: false, lens: false, lens_t: 0.0, slow: 0, pace: (0, 0), half: 0,
+            motion: true, behind: vec![], aiming: false, took: Shape::default(), lens: false, lens_t: 0.0, slow: 0, pace: (0, 0), half: 0,
             mouse: (0, 0), dim: 115, tiles: Tiles::new(1, 1), last: Chrome::default(), scratch: vec![], full: false, #[cfg(any(test, feature = "dev"))] view: vec![], #[cfg(any(test, feature = "dev"))] keys: vec![] }
     }
     /// Gives back everything a capture needed, including the window's own surface.
@@ -717,7 +737,7 @@ impl Overlay {
         self.redos.clear();
         (self.picked, self.editing, self.held, self.run) = (None, None, None, None);
         (self.aiming, self.lens, self.lens_t) = (true, false, 0.0);
-        self.behind.clear();
+        (self.behind, self.took) = (vec![], Shape::default());
         (self.color, self.thick, self.gauge, self.spin, self.motion) = (set.color, set.thick, None, 0, motion);
         self.bars_t = 0.0;
         self.dim = 256 - (set.dim as u32 * 256 / 100);
@@ -747,7 +767,7 @@ impl Overlay {
         self.copy_others();
         // Asked for only now, so that the screen goes dark no later for it.
         let all = Rect::new(0, 0, self.w, self.h);
-        self.behind = windows(self.hwnd).iter().map(|r| Rect::new(r.l, r.t, r.r, r.b).shift(-self.ox, -self.oy).and(&all)).filter(|r| !r.empty()).collect();
+        self.behind = windows(self.hwnd).iter().map(|(r, round)| Shape { r: Rect::new(r.l, r.t, r.r, r.b).shift(-self.ox, -self.oy), round: *round }).filter(|a| !a.r.and(&all).empty()).collect();
     }
     pub fn hide(&mut self) {
         if !self.open { return; }
@@ -768,10 +788,14 @@ impl Overlay {
         #[cfg(any(test, feature = "dev"))] if self.hwnd == 0 { return self.keys.contains(&vk); }
         key_down(vk)
     }
+    /// The part of a window that is on the screens.
+    fn seen(&self, a: &Shape) -> Rect { a.r.and(&Rect::new(0, 0, self.w, self.h)) }
+    /// The window whose rounded corners the selection has.
+    fn cut(&self) -> Option<Shape> { Some(self.took).filter(|a| a.round > 0.0 && !self.sel.empty() && self.seen(a) == self.sel) }
     /// The window that a click would take.
-    fn aim(&self) -> Option<Rect> {
+    fn aim(&self) -> Option<Shape> {
         if !self.sel.empty() || !(self.mode == Mode::Idle || self.aiming && matches!(self.mode, Mode::Selecting(..))) { return None; }
-        self.behind.iter().find(|r| r.has(self.mouse.0, self.mouse.1)).copied()
+        self.behind.iter().find(|a| a.r.has(self.mouse.0, self.mouse.1)).copied()
     }
     /// The pixel whose edges are being placed, and which way is out of the selection from there.
     fn placing(&self) -> ((i32, i32), (i32, i32)) {
@@ -810,8 +834,10 @@ impl Overlay {
         let (m, s) = self.mon(at.0, at.1);
         let d = |v: f32| (v * s).round() as i32;
         let mut c = Chrome { s, sel, tool: self.tool, color: self.color, thick: self.thick, undo: !self.undos.is_empty() || self.cur.is_some(), hover: self.hover, ..Default::default() };
+        c.cut = self.cut();
         if sel.empty() {
-            c.aim = self.aim();
+            // One that reaches off the screen gets a plain outline along the screen's edge.
+            c.aim = self.aim().map(|a| { let r = self.seen(&a); Shape { r, round: if r == a.r { a.round } else { 0.0 } } });
             if self.mode == Mode::Idle {
                 let w = width(HINT, Face::Ui, d(14.0)) + d(28.0);
                 c.hint = Some(Rect::wh((m.l + m.r - w) / 2, m.t + d(48.0), w, d(36.0)));
@@ -914,6 +940,7 @@ impl Overlay {
         if near != was { for (b, g, l) in [&near, &was] { for r in b.iter().map(|b| b.r).chain(g.iter().map(|g| g.r.grow(2))).chain(l.iter().map(|l| l.r.grow(2))) { self.tiles.rect(&r); } } }
         if c != self.last {
             self.tiles.swap(self.last.sel, c.sel);
+            if c.cut != self.last.cut { for a in c.cut.iter().chain(&self.last.cut) { for r in a.corners() { self.tiles.rect(&r.grow((5.0 * c.s) as i32 + 2)); } } }
             self.last.frame_damage(&c, &mut self.tiles);
             self.last.damage(&mut self.tiles);
             c.damage(&mut self.tiles);
@@ -957,6 +984,15 @@ impl Overlay {
             for i in self.items.iter().chain(&self.cur) { i.paint(&mut c, &mut self.scratch); }
         }
         c.clip = r;
+        if let Some(a) = self.last.cut {
+            for q in a.corners() {
+                let q = q.and(&s);
+                for y in q.t..q.b { for x in q.l..q.r {
+                    let to = &mut c.px[((y - r.t) * w + x) as usize];
+                    *to = blend(blend(0, src[(y * w + x) as usize], dim), *to, a.cover(x, y));
+                } }
+            }
+        }
         self.last.paint(&mut c, &mut self.scratch);
         if let Some(l) = &self.last.lens { l.paint(&mut c, src, w, self.h, self.last.s, dim); }
         // Flushed, because the next strip reuses the same pixels.
@@ -981,6 +1017,7 @@ impl Overlay {
             c.clip = Rect::new(0, y, r.w(), (y + STRIP).min(r.h()));
             for i in &marks { i.paint(&mut c, &mut self.scratch); }
         }
+        if let Some(a) = self.cut() { Shape { r: a.r.shift(-r.l, -r.t), ..a }.cut(&mut px, r.w(), r.h()); }
         Image { w: r.w(), h: r.h(), px }
     }
     /// Where the selection sits on the desktop.
@@ -1189,7 +1226,7 @@ impl Overlay {
         (self.mode, self.lens) = (Mode::Idle, false);
         unsafe { ReleaseCapture(); KillTimer(self.hwnd, 9); }
         if let Some(b) = self.pressed.take() { return if self.hit(x, y) == Some(b) { self.act(b) } else { Fx::None }; }
-        if let (Mode::Selecting(..), Some(r)) = (was, aim) { self.sel = r; }
+        if let (Mode::Selecting(..), Some(a)) = (was, aim) { (self.took, self.sel) = (a, self.seen(&a)); }
         if was == Mode::Drawing { self.commit(); }
         if let (Mode::Carrying(_, _, moved), Some((Some(i), from))) = (was, self.held.take()) {
             // A drag moves a mark. A plain click opens a note for typing, and picks anything else.
@@ -1462,7 +1499,8 @@ pub mod probe {
     pub fn no_tool(o: &mut Overlay) { o.tool = None; }
     /// Lets things move, as they do on screen.
     pub fn smooth(o: &mut Overlay) { o.motion = true; }
-    pub fn windows_are(o: &mut Overlay, r: &[Rect]) { o.behind = r.to_vec(); }
+    pub fn windows_are(o: &mut Overlay, r: &[Rect]) { round_windows_are(o, r, 0.0); }
+    pub fn round_windows_are(o: &mut Overlay, r: &[Rect], round: f32) { o.behind = r.iter().map(|&r| Shape { r, round }).collect(); }
     /// Opens far away from every screen. How long copying, drawing and both took.
     pub fn time_opening(o: &mut Overlay) -> [f64; 3] {
         let t = now();
@@ -1671,7 +1709,7 @@ mod tests {
         let mut o = overlay(1000, 800, 1.0);
         let (top, back) = (Rect::new(200, 150, 600, 500), Rect::new(100, 100, 900, 700));
         windows_are(&mut o, &[top, back]);
-        for (p, want) in [((300, 300), Some(top)), ((700, 300), Some(back)), ((950, 750), None)] { o.moved(p.0, p.1); fresh(&mut o, "outlining a window"); assert_eq!(o.last.aim, want); }
+        for (p, want) in [((300, 300), Some(top)), ((700, 300), Some(back)), ((950, 750), None)] { o.moved(p.0, p.1); fresh(&mut o, "outlining a window"); assert_eq!(o.last.aim.map(|a| a.r), want); }
         press(&mut o, 300, 300); fresh(&mut o, "taking a window");
         assert_eq!((sel(&o), o.last.aim), (top, None));
         // Clicking beside it only lets go. The click after that takes what is there.
@@ -1808,7 +1846,7 @@ mod tests {
                     9 => { o.act(Btn::Color); }
                     _ => {}
                 }
-                if any(20) == 0 { windows_are(&mut o, &[Rect::new(40, 30, 300, 260), Rect::new(0, 0, 640, 380)]); }
+                if any(20) == 0 { round_windows_are(&mut o, &[Rect::new(40, 30, 300, 260), Rect::new(0, 0, 640, 380), Rect::new(-3, 300, 500, 440)], [0.0, 3.0, 7.0, 11.0][any(4) as usize]); }
                 o.keys = [vec![], vec![], vec![0x11], vec![0x20]][any(4) as usize].clone();
                 if any(5) == 0 { o.moved(o.mouse.0, o.mouse.1); o.timer(9); o.timer(9); }
                 match any(9) {
@@ -1842,6 +1880,49 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn a_round_window_is_cut_along_its_corners() {
+        let mut o = overlay(1000, 800, 1.0);
+        let win = Rect::new(200, 150, 600, 500);
+        round_windows_are(&mut o, &[win, Rect::new(-3, 100, 900, 700)], 7.0);
+        o.moved(300, 300); fresh(&mut o, "a round outline");
+        press(&mut o, 300, 300); fresh(&mut o, "taking a round window");
+        let i = o.crop();
+        assert_eq!((i.w, i.h, i.cut()), (400, 350, true));
+        let a = |x: i32, y: i32| i.px[(y * i.w + x) as usize] >> 24;
+        // The same at all four, clear at the tip, whole from the curve's end on.
+        for (x, y) in [(0, 0), (399, 0), (0, 349), (399, 349)] {
+            let at = |dx: i32, dy: i32| a(if x == 0 { dx } else { x - dx }, if y == 0 { dy } else { y - dy });
+            assert_eq!((0..8).map(|d| at(d, 0)).collect::<Vec<_>>(), (0..8).map(|d| at(0, d)).collect::<Vec<_>>());
+            assert_eq!((at(0, 0), at(1, 0), at(7, 0), at(2, 2)), (0, 0, 255, 255));
+            assert!((1..255).contains(&at(4, 0)));
+        }
+        let cut = i.px.iter().filter(|p| *p >> 24 != 255).count();
+        assert!((40..80).contains(&cut), "{cut} pixels cut");
+        assert!(!i.on(WHITE).cut());
+        // On screen the tip is as dark as everything around it.
+        assert_eq!(picture(&o).px[(150 * 1000 + 200) as usize] == picture(&o).px[(300 * 1000 + 400) as usize], false);
+        // One step larger it is a plain rectangle, and back it is the window again.
+        o.key(0x27, false, true); fresh(&mut o, "growing a round window"); assert!(!o.crop().cut());
+        o.key(0x25, false, true); fresh(&mut o, "back to a round window"); assert!(o.crop().cut());
+        o.key(0x27, false, false); fresh(&mut o, "moving a round window"); assert!(!o.crop().cut());
+        // Of a window that reaches off the screen, only the corners that show are cut.
+        o.key(0x1B, false, false); o.down(850, 650); o.up(850, 650); if !o.has_sel() { press(&mut o, 850, 650); }
+        let i = o.crop();
+        assert_eq!((i.w, i.px[0] >> 24 == 255, i.px[899] >> 24), (900, false, 0));
+        // Dragged areas and square windows are never cut.
+        let mut o = overlay(1000, 800, 1.0);
+        drag(&mut o, (200, 150), (599, 499), 4); assert!(!o.crop().cut());
+        windows_are(&mut o, &[win]); press(&mut o, 900, 700); press(&mut o, 300, 300); assert_eq!(sel(&o), win); assert!(!o.crop().cut());
+    }
+    #[test]
+    fn nothing_from_behind_shows_on_the_curve() {
+        // A white window on red, with a curve that mixes both.
+        let (w, a) = (40, Shape { r: Rect::new(0, 0, 40, 30), round: 7.0 });
+        let mut px: Vec<u32> = (0..w * 30).map(|i| 0xFF00_0000 | blend(0xFF0000, 0xFFFFFF, a.cover(i % w, i / w))).collect();
+        a.cut(&mut px, w, 30);
+        assert!(px.iter().all(|p| p >> 24 == 0 && *p == 0 || p & 0xFFFFFF == 0xFFFFFF));
     }
     #[test]
     fn a_lost_release_ends_the_drag() {

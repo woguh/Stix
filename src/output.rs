@@ -1,5 +1,5 @@
 //! Where pictures go: clipboard, files, the printer.
-use crate::{gfx::Image, helper, sys::*, win::*};
+use crate::{gfx::Image, helper, raster::WHITE, sys::*, win::*};
 use core::ptr::null;
 
 /// Opens the clipboard, which another program can hold for a moment.
@@ -27,8 +27,32 @@ unsafe fn out_of_reach(h: H) -> bool {
     p == 0
 }
 
-/// Puts a picture on the clipboard. False if another program would not let go of it.
+/// Puts a picture on the clipboard. False if another program would not let go of it. One with
+/// rounded corners takes a moment longer, so that is best left to another thread.
 pub fn copy(hwnd: H, img: &Image) -> bool {
+    if !img.cut() { return copy_with(hwnd, img, 0); }
+    match helper::ask("copy", 0, &[&img.w.to_le_bytes(), &img.h.to_le_bytes(), bytes(img)], false) { Ok(Some(a)) => !a.is_empty(), _ => copy_with(hwnd, &img.on(WHITE), 0) }
+}
+/// Offers the picture twice: as a PNG, which keeps the corners see-through, and with white ones for
+/// apps that don't take that.
+#[inline(never)]
+pub fn copy_round(img: &Image) -> bool {
+    unsafe {
+        // The clipboard wants to belong to a window.
+        let h = CreateWindowExW(0, w("STATIC").as_ptr(), null(), 0, 0, 0, 0, 0, -3, 0, inst(), core::ptr::null_mut());
+        copy_with(h, &img.on(WHITE), encode(img).unwrap_or(0))
+    }
+}
+/// A picture as a PNG file in memory.
+unsafe fn encode(img: &Image) -> Option<H> {
+    let (mut s, mut g): (Obj, H) = (core::ptr::null_mut(), 0);
+    if CreateStreamOnHGlobal(0, 0, &mut s) != 0 { return None; }
+    let ok = gdiplus(img, |b| GdipSaveImageToStream(b, s, &codec(PNG), null())) == Some(0) && GetHGlobalFromStream(s, &mut g) == 0;
+    com!(s, 2, (),);
+    ok.then_some(g)
+}
+/// `png` may be 0. Either way it is the clipboard's from here on.
+fn copy_with(hwnd: H, img: &Image, png: H) -> bool {
     unsafe {
         let n = img.px.len() * 4;
         let g = GlobalAlloc(2, 40 + n);
@@ -39,7 +63,14 @@ pub fn copy(hwnd: H, img: &Image) -> bool {
         let row = img.w as usize;
         for (i, r) in img.px.chunks(row).rev().enumerate() { core::ptr::copy_nonoverlapping(r.as_ptr() as *const u8, p.add(40 + i * row * 4), row * 4); }
         GlobalUnlock(g);
-        let ok = clipboard(hwnd) && { EmptyClipboard(); let ok = SetClipboardData(8, g) != 0; CloseClipboard(); ok };
+        let ok = clipboard(hwnd) && {
+            EmptyClipboard();
+            // The better one comes first, because apps take the first they know.
+            if png != 0 { SetClipboardData(RegisterClipboardFormatW(w("PNG").as_ptr()), png); }
+            let ok = SetClipboardData(8, g) != 0;
+            CloseClipboard();
+            ok
+        };
         if !ok { GlobalFree(g); }
         ok
     }
@@ -82,26 +113,34 @@ pub fn save(path: &str, img: &Image) -> Result<(), String> {
     match as_text(e.ok().flatten()) { Some(e) if e.is_empty() => Ok(()), Some(e) => Err(e), None => save_here(path, img) }
 }
 fn bytes(img: &Image) -> &[u8] { unsafe { core::slice::from_raw_parts(img.px.as_ptr() as *const u8, img.px.len() * 4) } }
+const PNG: u32 = 0x557CF406;
+const JPG: u32 = 0x557CF401;
+const fn codec(n: u32) -> GUID { GUID { a: n, b: 0x1A04, c: 0x11D3, d: [0x9A, 0x73, 0, 0, 0xF8, 0x1E, 0xF3, 0x2E] } }
+/// Lends a picture to Windows' encoder. `None` if that would not start.
+unsafe fn gdiplus(img: &Image, f: impl FnOnce(PVOID) -> i32) -> Option<i32> {
+    let (mut token, mut bmp) = (0usize, core::ptr::null_mut());
+    let start = GdiplusStartupInput { version: 1, ..Default::default() };
+    if GdiplusStartup(&mut token, &start, core::ptr::null_mut()) != 0 { return None; }
+    // Only a cut picture has see-through pixels, so only there does the encoder look for them.
+    let mut st = GdipCreateBitmapFromScan0(img.w, img.h, img.w * 4, if img.cut() { 0x26200A } else { 0x22009 }, img.px.as_ptr() as *const u8, &mut bmp);
+    if st == 0 { st = f(bmp); GdipDisposeImage(bmp); }
+    GdiplusShutdown(token);
+    Some(st)
+}
 #[inline(never)]
 pub fn save_here(path: &str, img: &Image) -> Result<(), String> {
     let dir = parent(path);
     if !make_dirs(dir) { return Err(format!("Stix can't create {dir}. Pick another folder.")); }
-    const fn codec(n: u32) -> GUID { GUID { a: n, b: 0x1A04, c: 0x11D3, d: [0x9A, 0x73, 0, 0, 0xF8, 0x1E, 0xF3, 0x2E] } }
     const QUALITY: GUID = GUID { a: 0x1D5BE4B5, b: 0xFA4A, c: 0x452D, d: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB] };
     let jpg = path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
-    unsafe {
-        let (mut token, mut bmp) = (0usize, core::ptr::null_mut());
-        let start = GdiplusStartupInput { version: 1, ..Default::default() };
-        if GdiplusStartup(&mut token, &start, core::ptr::null_mut()) != 0 { return Err("Windows could not start its picture encoder.".into()); }
-        let mut st = GdipCreateBitmapFromScan0(img.w, img.h, img.w * 4, 0x22009, img.px.as_ptr() as *const u8, &mut bmp);
-        if st == 0 {
-            let q = 93u32;
-            let ep = EncoderParameters { count: 1, guid: QUALITY, n: 1, ty: 4, value: &q as *const _ as _ };
-            st = GdipSaveImageToFile(bmp, w(path).as_ptr(), &codec(if jpg { 0x557CF401 } else { 0x557CF406 }), if jpg { &ep } else { null() });
-            GdipDisposeImage(bmp);
-        }
-        GdiplusShutdown(token);
-        if st == 0 { Ok(()) } else { Err(format!("Windows can't write to {dir}. Pick another folder.")) }
+    // A JPG can't be see-through.
+    let flat = (jpg && img.cut()).then(|| img.on(WHITE));
+    let q = 93u32;
+    let ep = EncoderParameters { count: 1, guid: QUALITY, n: 1, ty: 4, value: &q as *const _ as _ };
+    match unsafe { gdiplus(flat.as_ref().unwrap_or(img), |b| GdipSaveImageToFile(b, w(path).as_ptr(), &codec(if jpg { JPG } else { PNG }), if jpg { &ep } else { null() })) } {
+        Some(0) => Ok(()),
+        Some(_) => Err(format!("Windows can't write to {dir}. Pick another folder.")),
+        None => Err("Windows could not start its picture encoder.".into()),
     }
 }
 
@@ -110,6 +149,8 @@ pub fn print(img: &Image) -> Result<(), String> {
 }
 #[inline(never)]
 pub fn print_here(img: &Image) -> Result<(), String> {
+    let flat = img.cut().then(|| img.on(WHITE));
+    let img = flat.as_ref().unwrap_or(img);
     unsafe {
         // Return a device context, hide "Selection" and "Pages".
         let mut p = PRINTDLGW { size: 120, flags: 0x100 | 0x4 | 0x8 | 0x40000, copies: 1, ..Default::default() };
@@ -187,6 +228,11 @@ mod tests {
             assert!(std::fs::read(&p).unwrap().starts_with(magic));
             assert_ne!(free_path(&d, n), p);
         }
+        // Cut corners stay see-through in a PNG, and turn white in a JPG.
+        let file = |n: &str, img: &Image| { let p = free_path(&d, n); save(&p, img).unwrap(); std::fs::read(&p).unwrap() };
+        let round = Image { w: 3, h: 2, px: vec![0, 0x809922D2, 0xFF9922D2, 0xFF9922D2, 0xFF9922D2, 0xFF9922D2] };
+        assert_ne!(file("c.png", &round), file("c.png", &round.on(WHITE)));
+        assert_eq!(file("c.jpg", &round), file("c.jpg", &round.on(WHITE)));
         assert!(save("Q:\\nope\\x.png", &img).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }

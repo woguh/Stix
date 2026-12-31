@@ -2,6 +2,12 @@
 
 What changed in each version of Stix, newest first.
 
+## 1.4 (2026-12-31)
+
+- Click a window with rounded corners, and the picture is rounded too. Nothing from behind the window shows at its corners or along its edges.
+- The corners are see-through in PNG files and in apps that can paste them. Elsewhere, such as in JPG files, they are white.
+- The outline, the selection and pinned screenshots follow the same curve.
+
 ## 1.3.1 (2026-12-28)
 
 - Print Screen works while Task Manager, or another app running as administrator, is in front.

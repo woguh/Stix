@@ -20,6 +20,12 @@ impl Drop for Dib { fn drop(&mut self) { unsafe { SelectObject(self.dc, self.old
 
 #[derive(Clone, Default)]
 pub struct Image { pub w: i32, pub h: i32, pub px: Vec<u32> }
+impl Image {
+    /// Whether rounded corners were cut out of it. That always reaches a pixel in a corner.
+    pub fn cut(&self) -> bool { let (w, n) = (self.w as usize, self.px.len()); n > 0 && [0, w - 1, n - w, n - 1].iter().any(|&i| self.px[i] >> 24 != 255) }
+    /// For places that can't show see-through pixels.
+    pub fn on(&self, back: u32) -> Image { Image { px: self.px.iter().map(|&p| if p >> 24 == 255 { p } else { blend(back, p, p >> 24) }).collect(), ..*self } }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Face { Ui, Bold, Note }

@@ -94,6 +94,7 @@ fn work(what: &str, owner: H, data: &[u8]) -> Option<Vec<u8>> {
         "open" => { output::open_here(&text()); None }
         "folder" => output::pick_folder_here(owner).map(String::into_bytes),
         "path" => { let t = text(); let (kind, dir) = t.split_once('\n')?; output::ask_path_here(owner, dir, kind == "jpg").map(String::into_bytes) }
+        "copy" => Some(if output::copy_round(&picture(data)?) { vec![1] } else { vec![] }),
         "print" => Some(output::print_here(&picture(data)?).err().unwrap_or_default().into_bytes()),
         "save" => {
             let n = int(data)? as usize;

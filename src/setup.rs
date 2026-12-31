@@ -262,7 +262,7 @@ impl Setup {
         let mix = |a: f32, b: f32| a + (b - a) * k;
         let sel = Rect::new(f(28.0), f(mix(52.0, 60.0)), f(mix(W as f32 - 28.0, tight)), f(mix(168.0, 160.0)));
         c.rrect(sel.l as f32, sel.t as f32, sel.w() as f32, sel.h() as f32, 0.0, RAISE, 1.0);
-        frame(c, sel, s);
+        frame(c, sel, s, 0.0);
         let size = text(&format!("{} KB", kb(self.bytes())), Face::Bold, f(13.0));
         let tag = Rect::wh(sel.l, sel.t - f(33.0), size.w + f(16.0), f(24.0));
         pill(c, &tag, s);

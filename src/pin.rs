@@ -1,11 +1,16 @@
 //! Pinned shots: small always-on-top pictures you can drag around.
 #[allow(unused_imports)]
-use crate::{gfx::{Dib, Image}, menu, output, raster::{Math, PURPLE}, sys::*, win::*};
+use crate::{gfx::{Dib, Image}, menu, output, raster::{blend, Math, PURPLE}, sys::*, win::*};
 
-struct Pin { dib: Dib, zoom: f32 }
+/// `cut` holds the pixels at rounded corners, which are shown in the color of the edge.
+struct Pin { dib: Dib, cut: Vec<(usize, u32)>, zoom: f32 }
 impl Pin {
     /// A second copy of the pixels exists only while one is needed.
-    fn picture(&self) -> Image { Image { w: self.dib.w, h: self.dib.h, px: self.dib.px().to_vec() } }
+    fn picture(&self) -> Image {
+        let mut px = self.dib.px().to_vec();
+        for (i, p) in &self.cut { px[*i] = *p; }
+        Image { w: self.dib.w, h: self.dib.h, px }
+    }
 }
 const EDGE: i32 = 2;
 
@@ -19,10 +24,14 @@ pub fn register() {
 pub fn open(img: Image, x: i32, y: i32) {
     let Some(mut dib) = Dib::new(img.w, img.h) else { return };
     dib.px_mut().copy_from_slice(&img.px);
+    let mut cut = vec![];
+    if img.cut() { for (i, &p) in img.px.iter().enumerate().filter(|p| p.1 >> 24 != 255) { cut.push((i, p)); dib.px_mut()[i] = blend(PURPLE, p, p >> 24); } }
     let (iw, ih) = (img.w + 2 * EDGE, img.h + 2 * EDGE);
     unsafe {
         let h = CreateWindowExW(0x8 | 0x80, w("StixPin").as_ptr(), w("Pinned screenshot").as_ptr(), 0x8000_0000, x - EDGE, y - EDGE, iw, ih, 0, 0, inst(), core::ptr::null_mut());
-        SetWindowLongPtrW(h, -21, Box::into_raw(Box::new(Pin { dib, zoom: 1.0 })) as isize);
+        // The edge follows the curve.
+        if !cut.is_empty() { DwmSetWindowAttribute(h, 33, &2u32 as *const u32 as _, 4); }
+        SetWindowLongPtrW(h, -21, Box::into_raw(Box::new(Pin { dib, cut, zoom: 1.0 })) as isize);
         ShowWindow(h, 5);
         SetForegroundWindow(h);
     }

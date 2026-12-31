@@ -13,7 +13,7 @@ Stix waits in the tray until you press <kbd>Print Screen</kbd>. Drag an area and
 
 | Do this | To |
 |---|---|
-| **Click a window** | Select exactly that window |
+| **Click a window** | Select exactly that window, rounded corners included |
 | Hold <kbd>Space</kbd> | Slide the selection while you are still drawing it |
 | Hold <kbd>Shift</kbd> | Keep lines straight and rectangles square |
 | Turn the **mouse wheel** | Make what you draw thicker or thinner |

@@ -174,7 +174,7 @@ fn carry_out(fx: Fx) {
             let mut img = take();
             if img.cut() {
                 // Rounded corners take some work, which goes on after the screen is free again.
-                if fx == Fx::Search { img = img.on(raster::WHITE); } else {
+                if fx == Fx::Search { img = img.on(0); } else {
                     let job = move || if !output::copy(hwnd, &img) { unsafe { PostMessageW(hwnd, NOT_COPIED, 0, 0); } };
                     if !spawn(Box::new(job)) { unsafe { PostMessageW(hwnd, NOT_COPIED, 0, 0); } }
                     return;

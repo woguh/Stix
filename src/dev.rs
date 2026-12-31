@@ -17,6 +17,7 @@ fn scenes(dir: &Path) {
         round_windows_are(&mut o, &[r(k(130), k(120), k(760), k(470))], 8.0 * s - 1.0);
         o.moved(k(400), k(300)); o.frame(1.0); o.down(k(400), k(300)); o.up(k(400), k(300)); o.frame(1.0);
         save(&format!("n0-taken-{s}.png"), &picture(&o));
+        save(&format!("n0-saved-{s}.jpg"), &o.crop());
         let mut o = overlay(k(960), k(560), s);
         round_windows_are(&mut o, &[r(k(130), k(120), k(760), k(470))], 8.0 * s - 1.0);
         o.moved(k(400), k(300)); o.frame(1.0);
@@ -231,9 +232,9 @@ fn clip() {
         let f = std::slice::from_raw_parts(GlobalLock(GetClipboardData(png)) as *const u8, 26);
         assert_eq!((&f[1..4], f[19], f[23], f[25]), (&b"PNG"[..], 3, 2, 6));
         let px = std::slice::from_raw_parts((GlobalLock(GetClipboardData(8)) as *const u8).add(40) as *const u32, 6);
-        assert_eq!((px[3] & 0xFFFFFF, px[5] & 0xFFFFFF), (0xFFFFFF, 0x112233));
+        assert_eq!((px[3] & 0xFFFFFF, px[5] & 0xFFFFFF), (0, 0x112233));
         CloseClipboard();
-        println!("clipboard: a round one is a PNG first, then a picture with white corners");
+        println!("clipboard: a round one is a PNG first, then a picture with black corners");
         // Not by way of a helper: one started from here would use the real clipboard.
         let (n, m) = (2560usize, 1392usize);
         let mut big = Image { w: n as i32, h: m as i32, px: (0..n * m).map(|i| 0xFF000000 | (i as u32 / 7).wrapping_mul(2654435761) >> 12).collect() };

@@ -31,16 +31,16 @@ unsafe fn out_of_reach(h: H) -> bool {
 /// rounded corners takes a moment longer, so that is best left to another thread.
 pub fn copy(hwnd: H, img: &Image) -> bool {
     if !img.cut() { return copy_with(hwnd, img, 0); }
-    match helper::ask("copy", 0, &[&img.w.to_le_bytes(), &img.h.to_le_bytes(), bytes(img)], false) { Ok(Some(a)) => !a.is_empty(), _ => copy_with(hwnd, &img.on(WHITE), 0) }
+    match helper::ask("copy", 0, &[&img.w.to_le_bytes(), &img.h.to_le_bytes(), bytes(img)], false) { Ok(Some(a)) => !a.is_empty(), _ => copy_with(hwnd, &img.on(0), 0) }
 }
-/// Offers the picture twice: as a PNG, which keeps the corners see-through, and with white ones for
+/// Offers the picture twice: as a PNG, which keeps the corners see-through, and with black ones for
 /// apps that don't take that.
 #[inline(never)]
 pub fn copy_round(img: &Image) -> bool {
     unsafe {
         // The clipboard wants to belong to a window.
         let h = CreateWindowExW(0, w("STATIC").as_ptr(), null(), 0, 0, 0, 0, 0, -3, 0, inst(), core::ptr::null_mut());
-        copy_with(h, &img.on(WHITE), encode(img).unwrap_or(0))
+        copy_with(h, &img.on(0), encode(img).unwrap_or(0))
     }
 }
 /// A picture as a PNG file in memory.
@@ -133,8 +133,8 @@ pub fn save_here(path: &str, img: &Image) -> Result<(), String> {
     if !make_dirs(dir) { return Err(format!("Stix can't create {dir}. Pick another folder.")); }
     const QUALITY: GUID = GUID { a: 0x1D5BE4B5, b: 0xFA4A, c: 0x452D, d: [0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB] };
     let jpg = path.rsplit('.').next().is_some_and(|e| e.eq_ignore_ascii_case("jpg") || e.eq_ignore_ascii_case("jpeg"));
-    // A JPG can't be see-through.
-    let flat = (jpg && img.cut()).then(|| img.on(WHITE));
+    // A JPG can't be see-through, so its corners are black.
+    let flat = (jpg && img.cut()).then(|| img.on(0));
     let q = 93u32;
     let ep = EncoderParameters { count: 1, guid: QUALITY, n: 1, ty: 4, value: &q as *const _ as _ };
     match unsafe { gdiplus(flat.as_ref().unwrap_or(img), |b| GdipSaveImageToFile(b, w(path).as_ptr(), &codec(if jpg { JPG } else { PNG }), if jpg { &ep } else { null() })) } {
@@ -228,11 +228,13 @@ mod tests {
             assert!(std::fs::read(&p).unwrap().starts_with(magic));
             assert_ne!(free_path(&d, n), p);
         }
-        // Cut corners stay see-through in a PNG, and turn white in a JPG.
+        // Cut corners stay see-through in a PNG, and turn black in a JPG.
         let file = |n: &str, img: &Image| { let p = free_path(&d, n); save(&p, img).unwrap(); std::fs::read(&p).unwrap() };
         let round = Image { w: 3, h: 2, px: vec![0, 0x809922D2, 0xFF9922D2, 0xFF9922D2, 0xFF9922D2, 0xFF9922D2] };
         assert_ne!(file("c.png", &round), file("c.png", &round.on(WHITE)));
-        assert_eq!(file("c.jpg", &round), file("c.jpg", &round.on(WHITE)));
+        assert_eq!(file("c.jpg", &round), file("c.jpg", &round.on(0)));
+        assert_ne!(file("c.jpg", &round), file("c.jpg", &round.on(WHITE)));
+        assert_eq!(round.on(0).px[0], 0xFF00_0000);
         assert!(save("Q:\\nope\\x.png", &img).is_err());
         std::fs::remove_dir_all(dir).unwrap();
     }

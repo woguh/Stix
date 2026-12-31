@@ -2,6 +2,10 @@
 
 What changed in each version of Stix, newest first.
 
+## 1.4.1 (2026-12-31)
+
+- The corners of rounded windows are black, not white, in JPG files and in apps that can't paste them see-through.
+
 ## 1.4 (2026-12-31)
 
 - Click a window with rounded corners, and the picture is rounded too. Nothing from behind the window shows at its corners or along its edges.
